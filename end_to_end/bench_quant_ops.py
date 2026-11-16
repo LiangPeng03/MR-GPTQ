@@ -126,9 +126,9 @@ def main(argv=None):
     torch.manual_seed(args.seed)
     torch.set_grad_enabled(False)
     gamma = torch.tensor([64.], device="cuda", dtype=torch.float32)
-    names = ["ABSO_Triton_fused", "ABSO_Triton_fused_3round", "ABSO_CUDA_identity", "4o6_MSE_Triton_adapted", "ScaleSearch_Triton_adapted",
+    names = ["AbsMax_Triton_fused", "ABSO_Triton_fused", "ABSO_Triton_fused_3round", "ABSO_CUDA_identity", "4o6_MSE_Triton_adapted", "ScaleSearch_Triton_adapted",
              "ScaleSweep_MSE_Triton", "ScaleSweep_WMSE_Triton"]
-    kinds = dict(zip(names, ["abso_fused", "abso_3round", "abso", "4o6", "search", "sweep_mse", "sweep_wmse"]))
+    kinds = dict(zip(names, ["absmax", "abso_fused", "abso_3round", "abso", "4o6", "search", "sweep_mse", "sweep_wmse"]))
     if args.methods is not None:
         if len(set(args.methods)) != len(args.methods) or any(n not in kinds for n in args.methods):
             raise ValueError("Unknown or duplicate method name")
@@ -138,6 +138,8 @@ def main(argv=None):
         def call():
             if kind == "abso":
                 q, s = nvfp4_lss_quant_identity(x, gamma)
+            elif kind == "absmax":
+                q, s = impl.absmax_fused_quantize(x, gamma)
             elif kind == "abso_fused":
                 q, s = impl.abso_fused_quantize(x, gamma)
             elif kind == "abso_3round":
@@ -160,7 +162,7 @@ def main(argv=None):
         for name in names:
             kind = kinds[name]
             actual = make(kind, x, importance)()
-            expected_q, expected_s = abso_reference(x, gamma, 3 if kind == "abso_3round" else 1) if kind in ("abso", "abso_fused", "abso_3round") else reference(x, gamma, importance, kind)
+            expected_q, expected_s = abso_reference(x, gamma, {"absmax": 0, "abso_3round": 3}.get(kind, 1)) if kind in ("absmax", "abso", "abso_fused", "abso_3round") else reference(x, gamma, importance, kind)
             if not torch.equal(actual[0], expected_q):
                 mismatch = actual[0] != expected_q
                 def canonical_zero_bytes(value):
@@ -182,6 +184,21 @@ def main(argv=None):
             x[:, :16] = 0
             x[:, 16:32] *= 10000
             x[:, 32:48] *= .0001
+            if "absmax" in [kinds[name] for name in names]:
+                expected_q0, expected_s0 = abso_reference(x, gamma, rounds=0)
+                actual0 = impl.absmax_fused_quantize(x, gamma)
+                assert torch.equal(actual0[0], expected_q0), (m, k, "AbsMax FP4 bytes")
+                assert torch.equal(actual0[1].view(torch.uint8), expected_s0.view(torch.uint8)), (m, k, "AbsMax FP8 bytes")
+                torch.cuda.synchronize()
+                graph0 = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph0):
+                    captured0 = impl.absmax_fused_quantize(x, gamma)
+                graph0.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(captured0[0], expected_q0), (m, k, "AbsMax graph FP4 bytes")
+                assert torch.equal(captured0[1].view(torch.uint8), expected_s0.view(torch.uint8)), (m, k, "AbsMax graph FP8 bytes")
+                print(f"ABSMAX_BITEXACT_OK M={m} K={k} eager/graph", flush=True)
+                del expected_q0, expected_s0, actual0, captured0, graph0
             old = nvfp4_lss_quant_identity(x, gamma)
             new = impl.abso_fused_quantize(x, gamma)
             assert torch.equal(old[0], new[0]), (m, k, "fused/native FP4 bytes")
@@ -231,6 +248,7 @@ def main(argv=None):
         scalesearch="project-adapted Triton; frozen-global interface; not official backend benchmark",
         abso="fused Triton and unfused native CUDA, checked byte-identical; no DACC/BITR",
         abso_iterations="1 or 3 LS updates, code reassignment between updates; one E4M3 projection after final update; matches LSS_3ROUND calibration semantics",
+        absmax="group AbsMax/6 in BF16, one E4M3 projection and FP4 pack; frozen tensor inverse-global scale; no LS/search or online tensor-amax reduction",
         input="Gaussian + 1% amplified outliers; hot repeated buffer",
         memory="separate per-mode allocator measurement: eager one call; graph capture + initial replay; peaks include output, exclude input/importance; reserved delta reported separately; not register/shared-memory usage"), indent=2, default=str))
     rows = []
