@@ -12,6 +12,195 @@ from .qlinear import QLinear
 from .quantizer import Quantizer
 
 
+def _unit_mean(v):
+    v = v.detach().float()
+    if not torch.isfinite(v).all() or (v < 0).any() or not (v.mean() > 0):
+        raise ValueError("Invalid activation sensitivity vector")
+    return v / v.mean()
+
+
+def _rotate(x, cos, sin):
+    left, right = x.chunk(2, dim=-1)
+    return x * cos + torch.cat((-right, left), dim=-1) * sin
+
+
+def _qk_pair_energy(q, k, wq, wk, cq, sq, ck, sk):
+    """Per-channel diagonal of the two separate attention-logit Jacobians.
+
+    q and k: [pairs, heads, d] before RoPE, with KV heads repeated for GQA.
+    Apply R_q^T R_k and R_k^T R_q to express partners in projection coordinates.
+    Excludes cross terms, softmax and V; the 1/d factor cancels at normalization.
+    """
+    k_local = _rotate(_rotate(k, ck, sk), cq, -sq)
+    q_local = _rotate(_rotate(q, cq, sq), ck, -sk)
+    # Sum outer products per head before contracting with the projection columns.
+    def energy(partner, weight):
+        h = partner.transpose(0, 1)
+        cov = torch.bmm(h.transpose(1, 2), h)
+        return (weight * torch.bmm(cov, weight)).sum((0, 1))
+    return energy(k_local, wq) + energy(q_local, wk)
+
+
+class QKSensitivity:
+    """Calibration only, scoped to unnormalized Llama Q/K with split-half RoPE."""
+    def __init__(self, attn, seed):
+        if hasattr(attn, "q_norm") or hasattr(attn, "k_norm"):
+            raise ValueError("QK-Norm requires a separate sensitivity estimator")
+        self.attn = attn
+        self.generator = torch.Generator(device="cpu").manual_seed(seed)
+        self.count = 0
+        self.rope = None
+        self.total = None
+        self.d = attn.head_dim
+        self.rep = attn.num_key_value_groups
+        self.wq = attn.q_proj.weight.detach().float().reshape(-1, self.d, attn.q_proj.in_features)
+        self.wk = attn.k_proj.weight.detach().float().reshape(-1, self.d, attn.k_proj.in_features)
+        if self.wq.shape[0] != self.rep * self.wk.shape[0]:
+            raise ValueError("Invalid GQA mapping")
+
+    def capture_rope(self, module, inputs, kwargs):
+        self.rope = kwargs.get("position_embeddings")
+        if self.rope is None and len(inputs) > 1:
+            self.rope = inputs[1]
+        if self.rope is None:
+            raise ValueError("Missing calibration RoPE embeddings")
+
+    @torch.no_grad()
+    def collect(self, module, inputs):
+        # q_proj receives the signed, DACC/BITR-transformed input before ABSO.
+        x = inputs[0].detach()
+        if x.ndim != 3 or x.shape[0] != 1 or self.rope is None:
+            raise ValueError("Expected one sequence and corresponding RoPE embeddings")
+        n = x.shape[1]
+        cos, sin = self.rope
+        self.rope = None
+        cos, sin = (v.reshape(-1, self.d).float() for v in (cos, sin))
+        if cos.shape[0] != n or sin.shape[0] != n:
+            raise ValueError("Unexpected rotary sequence length")
+        # 64 reproducible causal pairs per sequence; independent of global RNG.
+        t = torch.randint(n, (64,), generator=self.generator)
+        u = (torch.rand(64, generator=self.generator) * (t + 1)).long()
+        t, u = t.to(x.device), u.to(x.device)
+        def project(idx, fc):
+            bias = None if fc.bias is None else fc.bias.float()
+            return F.linear(x[0, idx].float(), fc.weight.float(), bias).reshape(-1, fc.out_features // self.d, self.d)
+        q = project(t, module)
+        k = project(u, self.attn.k_proj).repeat_interleave(self.rep, dim=1)
+        energy = _qk_pair_energy(q, k, self.wq, self.wk.repeat_interleave(self.rep, dim=0),
+                                 cos[t, None], sin[t, None], cos[u, None], sin[u, None])
+        self.total = energy if self.total is None else self.total + energy
+        self.count += 1
+
+    def finish(self, expected):
+        if self.count != expected:
+            raise RuntimeError(f"QK calibration captured {self.count} sequences, expected {expected}")
+        vector = _unit_mean(self.total.clamp_min(0)).cpu()
+        for fc in (self.attn.q_proj, self.attn.k_proj, self.attn.v_proj):
+            fc._abso_qk = vector
+        print(f"[ABSO QK] layer={self.attn.layer_idx} pairs={64*self.count} "
+              f"heads={self.wq.shape[0]} kv_heads={self.wk.shape[0]}", flush=True)
+
+
+def validate_abso_sensitivity():
+    """Compare the calibration proxy to explicit per-pair logit gradients."""
+    with torch.random.fork_rng(devices=[]), torch.enable_grad():
+        torch.random.default_generator.manual_seed(0)
+        wq = torch.randn(9, 8, 16)
+        wk = torch.randn(3, 8, 16).repeat_interleave(3, dim=0)
+        x, y = (torch.randn(7, 16, requires_grad=True) for _ in range(2))
+        q = torch.einsum("ti,hdi->thd", x, wq)
+        k = torch.einsum("ti,hdi->thd", y, wk)
+        angles = [torch.randn(7, 1, 4).repeat(1, 1, 2) for _ in range(2)]
+        cq, sq, ck, sk = (angles[0].cos(), angles[0].sin(), angles[1].cos(), angles[1].sin())
+        got = _qk_pair_energy(q, k, wq, wk, cq, sq, ck, sk)
+        logits = (_rotate(q, cq, sq) * _rotate(k, ck, sk)).sum(-1)
+        expected = torch.zeros_like(got)
+        for head in range(9):
+            gx, gy = torch.autograd.grad(logits[:, head].sum(), (x, y), retain_graph=True)
+            expected += (gx.square() + gy.square()).sum(0)
+        torch.testing.assert_close(got, expected, rtol=2e-5, atol=1e-4)
+        print("ABSO QK GQA/RoPE gradient check: OK", flush=True)
+
+
+@torch.no_grad()
+def run_abso_sensitivity(model, tokenizer, args):
+    """One fixed-weight A0/A1/A2/A3 pilot. No model files are written."""
+    from ..metrics.perplexity import compute_perplexity
+    from ..utils.data_utils import get_wikitext2, get_c4_eval
+    model.eval()
+    root = Path(args.abso_sensitivity)
+    layers = [(n, m) for n, m in model.named_modules() if isinstance(m, QLinear)]
+    if len(layers) != 7 * model.config.num_hidden_layers:
+        raise RuntimeError(f"Unexpected projection count: {len(layers)}")
+    base = {n: m.act_quantizer for n, m in layers}
+    for n, m in layers:
+        if (m._train_mode or base[n].observer.value != "lss" or base[n]._track_global_scale
+                or not hasattr(m, "_nada_diag_importance")):
+            raise RuntimeError(f"Expected frozen ABSO and calibrated importance for {n}")
+        if hasattr(m, "_abso_qk") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
+            raise RuntimeError(f"QK sensitivity assigned to wrong projection: {n}")
+    state = tensor_hash(model.state_dict().items())
+    globals_hash = tensor_hash((n, q.global_scale) for n, q in base.items())
+    tests = [get_wikitext2(tokenizer, args.sequence_length), get_c4_eval(tokenizer, args.sequence_length)]
+    if not all(len(t) for t in tests):
+        raise ValueError("Empty PPL evaluation set")
+    print("[ABSO] frozen model SHA256:", state, flush=True)
+    info = dict(model=args.model_name_or_path, seed=args.seed, samples=args.num_sequences,
+                sequence_length=args.sequence_length, calibration_sha256=args.abso_token_hash,
+                model_sha256=state, activation_global_sha256=globals_hash, weight_observer="mse_n",
+                qk="64 causal pairs per sequence, GQA + relative RoPE, no softmax", mix=0.5,
+                eval_blocks=[len(t) for t in tests], gpu=torch.cuda.get_device_name(0),
+                torch_version=torch.__version__)
+    (root / "manifest.json").write_text(json.dumps(info, indent=2))
+    with (root / "summary.tsv").open("x", newline="") as out:
+        writer = csv.writer(out, delimiter="\t")
+        writer.writerow(["arm", "method", "weighted_projections", "WKT2", "C4",
+                         "delta_WKT2_vs_A0", "delta_C4_vs_A0", "delta_WKT2_vs_A1", "delta_C4_vs_A1"])
+        results = []
+        try:
+            for arm, method in enumerate(("NADA-Base", "NADA-WH", "NADA-QK", "NADA-WHQK")):
+                cache = {}
+                count = 0
+                for n, layer in layers:
+                    original = base[n]
+                    layer.act_quantizer = original
+                    is_qkv = hasattr(layer, "_abso_qk")
+                    if arm == 0 or (arm == 2 and not is_qkv):
+                        continue
+                    if id(original) not in cache:
+                        wh = _unit_mean(layer._nada_diag_importance)
+                        importance = wh
+                        if is_qkv and arm in (2, 3):
+                            qk = layer._abso_qk
+                            importance = qk if arm == 2 else (wh + qk) * .5
+                        aq = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
+                                       scale_precision="e4m3", observer="lss_wmse")
+                        aq.global_scale = original.global_scale.clone()
+                        aq._track_global_scale = False
+                        aq.importance = importance.to(layer.weight.device)
+                        cache[id(original)] = aq
+                    layer.act_quantizer = cache[id(original)]
+                    count += 1
+                print(f"START A{arm} {method} weighted={count}/{len(layers)}", flush=True)
+                scores = [compute_perplexity(model, data, batch_size=1) for data in tests]
+                if not all(math.isfinite(v) and v > 0 for v in scores):
+                    raise ValueError(f"Invalid PPL: {scores}")
+                if (tensor_hash(model.state_dict().items()) != state or
+                        tensor_hash((n, m.act_quantizer.global_scale) for n, m in layers) != globals_hash):
+                    raise RuntimeError("Frozen weights/transforms or global scales changed")
+                results.append(scores)
+                def delta(index):
+                    return [a - b for a, b in zip(scores, results[index])] if index <= arm else ["", ""]
+                row = [f"A{arm}", method, count, *scores, *delta(0), *delta(1)]
+                writer.writerow(row)
+                out.flush()
+                print("[ABSO RESULT]", *row, flush=True)
+        finally:
+            for n, layer in layers:
+                layer.act_quantizer = base[n]
+    print("ALL ABSO ARMS DONE:", root / "summary.tsv", flush=True)
+
+
 def tensor_hash(tensors):
     digest = hashlib.sha256()
     for name, tensor in tensors:

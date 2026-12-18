@@ -1481,7 +1481,7 @@ def gptq_quantization(
             [block.mlp.down_proj],
         ):
             set_scalesweep_activation_importance(linears)
-            if getattr(args, "nada_diagnostics", None):
+            if getattr(args, "nada_diagnostics", None) or getattr(args, "abso_sensitivity", None):
                 importance = sum(layer.weight.detach().float().square().sum(0)
                                  for layer in linears) / sum(layer.weight.shape[0] for layer in linears)
                 for layer in linears:
@@ -1596,6 +1596,12 @@ def gptq_quantization(
                 layer._train_mode = False
 
         # 5. Process calibration data (Collects Hessian aligned with rotated weights)
+        if getattr(args, "abso_sensitivity", None):
+            from .nada_diagnostics import QKSensitivity
+            pilot = QKSensitivity(block.self_attn, args.seed + block_idx)
+            hooks["pilot_rope"] = block.self_attn.register_forward_pre_hook(
+                pilot.capture_rope, with_kwargs=True)
+            hooks["pilot_qk"] = block.self_attn.q_proj.register_forward_pre_hook(pilot.collect)
         device_type = torch.accelerator.current_accelerator().type if hasattr(torch, "accelerator") else "cuda"
         for inp_args, inp_kwargs in zip(input_args, input_kwargs):
             inp_kwargs["use_cache"] = False
@@ -1605,6 +1611,9 @@ def gptq_quantization(
                 block(*to(inp_args, device=device), **to(inp_kwargs, device=device))
         
         # --- NEW: AWQ SEARCH & FUSION ---
+        if getattr(args, "abso_sensitivity", None):
+            pilot.finish(args.num_sequences)
+            del pilot
         if getattr(args, "awq", 0) > 0 or getattr(args, "gajs", False):
             from .awq import run_awq_search
             from ..transforms.transforms import CompositeTransform, DiagonalScaleTransform

@@ -407,6 +407,8 @@ def parse_args():
     )
     parser.add_argument("--nada_diagnostics", type=str, default=None,
                         help="Output directory for fixed-weight activation and post-GPTQ scale diagnostics.")
+    parser.add_argument("--abso_sensitivity", metavar="OUTPUT_DIR",
+                        help="SmolLM2-135M only: paired A0/A1/A2/A3 activation PPL, one GPTQ pass.")
     parser.add_argument("--nada_refit_groups", type=int, default=8,
                         help="Maximum weight groups per linear layer updated in one refit sweep.")
     parser.add_argument("--gptq_lazy_group_scales", action="store_true",
@@ -684,6 +686,19 @@ def parse_args():
     )
     # Parse arguments
     args = parser.parse_args()
+    if args.abso_sensitivity:
+        if (not args.gptq or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
+                or args.w_observer != "mse_n" or args.a_observer != "lss"
+                or args.channel_resort != "channel_cluster" or args.channel_rescale != "gics"
+                or args.transform_class != "identity" or not args.fuse_global_scale
+                or args.quantization_order != "activation" or args.dtype != "bfloat16"
+                or not args.eval_perplexity or args.eval_openllm or args.export_quantized_model
+                or args.validate_realquant_export or args.compile or args.cpu_offload_eval
+                or args.nada_wmse or args.nada_diagnostics or args.dacc_weighted_proxy
+                or args.scalesweep or args.scalesearch or args.permuquant or args.lock_global_scale
+                or args.awq or args.gajs or args.smoothquant_alpha is not None or args.amp):
+            parser.error("--abso_sensitivity requires original NADA GPTQ W4A4 mse_n/lss, "
+                         "channel_cluster + gics, BF16 and PPL only, without other ablations.")
     if sum((args.scalesweep is not None, args.scalesearch, args.permuquant,
             args.nada_wmse is not None)) > 1:
         parser.error("Select one of --scalesweep, --scalesearch, --permuquant, or --nada_wmse.")
@@ -902,6 +917,9 @@ def main():
         )
 
     model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, **model_load_kwargs)
+    if args.abso_sensitivity and (model.config.model_type != "llama"
+            or model.config.hidden_size != 576 or model.config.num_hidden_layers != 30):
+        raise ValueError("This sensitivity pilot is limited to SmolLM2-135M.")
     is_hf_dispatched = args.hf_device_map == "auto"
     if not args.cpu_offload_modules and not is_hf_dispatched:
         model = model.to(device)
@@ -936,6 +954,11 @@ def main():
         args.num_sequences,
         args.seed
     )
+    if args.abso_sensitivity:
+        from src.quantization.nada_diagnostics import tensor_hash
+        from pathlib import Path
+        Path(args.abso_sensitivity).mkdir(parents=True, exist_ok=False)
+        args.abso_token_hash = tensor_hash([("calibration", torch.cat(calibration_data, dim=0))])
     if args.save_calibration_tokens:
         import tempfile
         from pathlib import Path
@@ -1047,6 +1070,10 @@ def main():
     wikitext2_ppl = None
     c4_ppl = None
 
+    if args.abso_sensitivity:
+        from src.quantization.nada_diagnostics import run_abso_sensitivity
+        run_abso_sensitivity(model, tokenizer, args)
+        return
     if args.nada_diagnostics:
         from src.quantization.nada_diagnostics import run_diagnostics
         run_diagnostics(model, tokenizer, args)
