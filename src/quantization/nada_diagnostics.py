@@ -24,15 +24,29 @@ def _rotate(x, cos, sin):
     return x * cos + torch.cat((-right, left), dim=-1) * sin
 
 
-def _qk_pair_energy(q, k, wq, wk, cq, sq, ck, sk):
+def _rms_forward_and_pullback(x, norm):
+    if norm is None:
+        return x, lambda v: v
+    gain, eps = norm
+    inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    z = x * inv
+    def pullback(v):
+        u = gain * v
+        return inv * (u - z * (z * u).mean(-1, keepdim=True))
+    return z * gain, pullback
+
+
+def _qk_pair_energy(q, k, wq, wk, cq, sq, ck, sk, qnorm=None, knorm=None):
     """Per-channel diagonal of the two separate attention-logit Jacobians.
 
     q and k: [pairs, heads, d] before RoPE, with KV heads repeated for GQA.
     Apply R_q^T R_k and R_k^T R_q to express partners in projection coordinates.
     Excludes cross terms, softmax and V; the 1/d factor cancels at normalization.
     """
-    k_local = _rotate(_rotate(k, ck, sk), cq, -sq)
-    q_local = _rotate(_rotate(q, cq, sq), ck, -sk)
+    q, dq = _rms_forward_and_pullback(q, qnorm)
+    k, dk = _rms_forward_and_pullback(k, knorm)
+    k_local = dq(_rotate(_rotate(k, ck, sk), cq, -sq))
+    q_local = dk(_rotate(_rotate(q, cq, sq), ck, -sk))
     # Sum outer products per head before contracting with the projection columns.
     def energy(partner, weight):
         h = partner.transpose(0, 1)
@@ -42,10 +56,14 @@ def _qk_pair_energy(q, k, wq, wk, cq, sq, ck, sk):
 
 
 class QKSensitivity:
-    """Calibration only, scoped to unnormalized Llama Q/K with split-half RoPE."""
+    """Calibration only: Llama or Qwen3 per-head RMSNorm with split-half RoPE."""
     def __init__(self, attn, seed):
-        if hasattr(attn, "q_norm") or hasattr(attn, "k_norm"):
-            raise ValueError("QK-Norm requires a separate sensitivity estimator")
+        def norm_params(module):
+            return (module.weight.detach().float(),
+                    getattr(module, "variance_epsilon", attn.config.rms_norm_eps))
+        self.norms = (None, None)
+        if attn.config.model_type == "qwen3":
+            self.norms = (norm_params(attn.q_norm), norm_params(attn.k_norm))
         self.attn = attn
         self.generator = torch.Generator(device="cpu").manual_seed(seed)
         self.count = 0
@@ -87,7 +105,7 @@ class QKSensitivity:
         q = project(t, module)
         k = project(u, self.attn.k_proj).repeat_interleave(self.rep, dim=1)
         energy = _qk_pair_energy(q, k, self.wq, self.wk.repeat_interleave(self.rep, dim=0),
-                                 cos[t, None], sin[t, None], cos[u, None], sin[u, None])
+                                 cos[t, None], sin[t, None], cos[u, None], sin[u, None], *self.norms)
         self.total = energy if self.total is None else self.total + energy
         self.count += 1
 
@@ -120,6 +138,17 @@ def validate_abso_sensitivity():
             expected += (gx.square() + gy.square()).sum(0)
         torch.testing.assert_close(got, expected, rtol=2e-5, atol=1e-4)
         print("ABSO QK GQA/RoPE gradient check: OK", flush=True)
+        qnorm, knorm = [(torch.randn(8), 1e-6) for _ in range(2)]
+        got = _qk_pair_energy(q, k, wq, wk, cq, sq, ck, sk, qnorm, knorm)
+        qn = F.rms_norm(q, (8,), qnorm[0], eps=qnorm[1])
+        kn = F.rms_norm(k, (8,), knorm[0], eps=knorm[1])
+        logits = (_rotate(qn, cq, sq) * _rotate(kn, ck, sk)).sum(-1)
+        expected = torch.zeros_like(got)
+        for head in range(9):
+            gx, gy = torch.autograd.grad(logits[:, head].sum(), (x, y), retain_graph=True)
+            expected += (gx.square() + gy.square()).sum(0)
+        torch.testing.assert_close(got, expected, rtol=2e-5, atol=1e-4)
+        print("ABSO Qwen3 QK-Norm/GQA/RoPE gradient check: OK", flush=True)
 
 
 @torch.no_grad()
@@ -149,6 +178,7 @@ def run_abso_sensitivity(model, tokenizer, args):
                 sequence_length=args.sequence_length, calibration_sha256=args.abso_token_hash,
                 model_sha256=state, activation_global_sha256=globals_hash, weight_observer="mse_n",
                 qk="64 causal pairs per sequence, GQA + relative RoPE, no softmax", mix=0.5,
+                qk_norm_jacobian=model.config.model_type == "qwen3",
                 eval_blocks=[len(t) for t in tests], gpu=torch.cuda.get_device_name(0),
                 torch_version=torch.__version__)
     (root / "manifest.json").write_text(json.dumps(info, indent=2))
