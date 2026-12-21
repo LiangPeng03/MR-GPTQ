@@ -409,6 +409,8 @@ def parse_args():
                         help="Output directory for fixed-weight activation and post-GPTQ scale diagnostics.")
     parser.add_argument("--abso_sensitivity", metavar="OUTPUT_DIR",
                         help="Sub-2B Llama/Qwen3: paired A0/A1/A2/A3 activation PPL, one GPTQ pass.")
+    parser.add_argument("--abso_extended", action="store_true",
+                        help="Also evaluate A4 (QKV only), A5 and A6 (WH fraction 0.25/0.75).")
     parser.add_argument("--nada_refit_groups", type=int, default=8,
                         help="Maximum weight groups per linear layer updated in one refit sweep.")
     parser.add_argument("--gptq_lazy_group_scales", action="store_true",
@@ -686,6 +688,8 @@ def parse_args():
     )
     # Parse arguments
     args = parser.parse_args()
+    if args.abso_extended and not args.abso_sensitivity:
+        parser.error("--abso_extended requires --abso_sensitivity OUTPUT_DIR")
     if args.abso_sensitivity:
         if (not args.gptq or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
                 or args.w_observer != "mse_n" or args.a_observer != "lss"

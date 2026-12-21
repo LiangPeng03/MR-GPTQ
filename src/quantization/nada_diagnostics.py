@@ -151,6 +151,25 @@ def validate_abso_sensitivity():
         print("ABSO Qwen3 QK-Norm/GQA/RoPE gradient check: OK", flush=True)
 
 
+def _abso_arms(extended):
+    # (name, normalized WH fraction on QKV, use WH on other projections).
+    # None keeps the original uniform LSS.
+    arms = [("NADA-Base", None, False), ("NADA-WH", 1., True),
+            ("NADA-QK", 0., False), ("NADA-WHQK", .5, True)]
+    if extended:
+        arms.extend([("NADA-WHQK-QKV-only", .5, False),
+                     ("NADA-WHQK-25", .25, True), ("NADA-WHQK-75", .75, True)])
+    return arms
+
+
+def _abso_mix(wh, qk, fraction):
+    if fraction == 1.:
+        return wh
+    if fraction == 0.:
+        return qk
+    return fraction * wh + (1. - fraction) * qk
+
+
 @torch.no_grad()
 def run_abso_sensitivity(model, tokenizer, args):
     """One fixed-weight A0/A1/A2/A3 pilot. No model files are written."""
@@ -174,10 +193,14 @@ def run_abso_sensitivity(model, tokenizer, args):
     if not all(len(t) for t in tests):
         raise ValueError("Empty PPL evaluation set")
     print("[ABSO] frozen model SHA256:", state, flush=True)
+    extended = getattr(args, "abso_extended", False)
+    arms = _abso_arms(extended)
     info = dict(model=args.model_name_or_path, seed=args.seed, samples=args.num_sequences,
                 sequence_length=args.sequence_length, calibration_sha256=args.abso_token_hash,
                 model_sha256=state, activation_global_sha256=globals_hash, weight_observer="mse_n",
-                qk="64 causal pairs per sequence, GQA + relative RoPE, no softmax", mix=0.5,
+                qk="64 causal pairs per sequence, GQA + relative RoPE, no softmax",
+                arms={f"A{i}": dict(method=name, qkv_wh_fraction=fraction, other_wh=other)
+                      for i, (name, fraction, other) in enumerate(arms)},
                 qk_norm_jacobian=model.config.model_type == "qwen3",
                 eval_blocks=[len(t) for t in tests], gpu=torch.cuda.get_device_name(0),
                 torch_version=torch.__version__)
@@ -185,24 +208,24 @@ def run_abso_sensitivity(model, tokenizer, args):
     with (root / "summary.tsv").open("x", newline="") as out:
         writer = csv.writer(out, delimiter="\t")
         writer.writerow(["arm", "method", "weighted_projections", "WKT2", "C4",
-                         "delta_WKT2_vs_A0", "delta_C4_vs_A0", "delta_WKT2_vs_A1", "delta_C4_vs_A1"])
+                         "delta_WKT2_vs_A0", "delta_C4_vs_A0", "delta_WKT2_vs_A1", "delta_C4_vs_A1"]
+                        + (["delta_WKT2_vs_A3", "delta_C4_vs_A3"] if extended else []))
         results = []
         try:
-            for arm, method in enumerate(("NADA-Base", "NADA-WH", "NADA-QK", "NADA-WHQK")):
+            for arm, (method, fraction, other_wh) in enumerate(arms):
                 cache = {}
                 count = 0
                 for n, layer in layers:
                     original = base[n]
                     layer.act_quantizer = original
                     is_qkv = hasattr(layer, "_abso_qk")
-                    if arm == 0 or (arm == 2 and not is_qkv):
+                    if fraction is None or (not is_qkv and not other_wh):
                         continue
                     if id(original) not in cache:
                         wh = _unit_mean(layer._nada_diag_importance)
                         importance = wh
-                        if is_qkv and arm in (2, 3):
-                            qk = layer._abso_qk
-                            importance = qk if arm == 2 else (wh + qk) * .5
+                        if is_qkv:
+                            importance = _abso_mix(wh, layer._abso_qk, fraction)
                         aq = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
                                        scale_precision="e4m3", observer="lss_wmse")
                         aq.global_scale = original.global_scale.clone()
@@ -211,6 +234,9 @@ def run_abso_sensitivity(model, tokenizer, args):
                         cache[id(original)] = aq
                     layer.act_quantizer = cache[id(original)]
                     count += 1
+                expected = (0 if fraction is None else 7 if other_wh else 3) * model.config.num_hidden_layers
+                if count != expected:
+                    raise RuntimeError(f"A{arm}: expected {expected} weighted projections, got {count}")
                 print(f"START A{arm} {method} weighted={count}/{len(layers)}", flush=True)
                 scores = [compute_perplexity(model, data, batch_size=1) for data in tests]
                 if not all(math.isfinite(v) and v > 0 for v in scores):
@@ -222,6 +248,8 @@ def run_abso_sensitivity(model, tokenizer, args):
                 def delta(index):
                     return [a - b for a, b in zip(scores, results[index])] if index <= arm else ["", ""]
                 row = [f"A{arm}", method, count, *scores, *delta(0), *delta(1)]
+                if extended:
+                    row.extend(delta(3))
                 writer.writerow(row)
                 out.flush()
                 print("[ABSO RESULT]", *row, flush=True)
