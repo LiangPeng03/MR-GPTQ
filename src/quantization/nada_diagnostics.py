@@ -182,19 +182,21 @@ def run_abso_sensitivity(model, tokenizer, args):
     if len(layers) != 7 * model.config.num_hidden_layers:
         raise RuntimeError(f"Unexpected projection count: {len(layers)}")
     base = {n: m.act_quantizer for n, m in layers}
+    extended = getattr(args, "abso_extended", False)
     for n, m in layers:
         if (m._train_mode or base[n].observer.value != "lss" or base[n]._track_global_scale
                 or not hasattr(m, "_nada_diag_importance")):
             raise RuntimeError(f"Expected frozen ABSO and calibrated importance for {n}")
         if hasattr(m, "_abso_qk") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
             raise RuntimeError(f"QK sensitivity assigned to wrong projection: {n}")
+        if extended and hasattr(m, "_nada_v_wh_importance") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
+            raise RuntimeError(f"V-only WH sensitivity assigned to wrong projection: {n}")
     state = tensor_hash(model.state_dict().items())
     globals_hash = tensor_hash((n, q.global_scale) for n, q in base.items())
     tests = [get_wikitext2(tokenizer, args.sequence_length), get_c4_eval(tokenizer, args.sequence_length)]
     if not all(len(t) for t in tests):
         raise ValueError("Empty PPL evaluation set")
     print("[ABSO] frozen model SHA256:", state, flush=True)
-    extended = getattr(args, "abso_extended", False)
     arms = _abso_arms(extended)
     info = dict(model=args.model_name_or_path, seed=args.seed, samples=args.num_sequences,
                 sequence_length=args.sequence_length, calibration_sha256=args.abso_token_hash,

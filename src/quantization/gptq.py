@@ -1488,9 +1488,9 @@ def gptq_quantization(
                     layer._nada_diag_importance = importance.cpu()
                 if len(linears) == 3 and linears[0] is block.self_attn.q_proj:
                     # A4B uses V-only WH, while QK remains the attention-logit proxy.
-                    linears[2]._nada_v_wh_importance = (
-                        linears[2].weight.detach().float().square().mean(0).cpu()
-                    )
+                    v_wh = linears[2].weight.detach().float().square().mean(0).cpu()
+                    for layer in linears:
+                        layer._nada_v_wh_importance = v_wh
 
         # 4. Create GPTQ handles and hooks
         gptq_handles = {}
