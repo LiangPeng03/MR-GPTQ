@@ -158,7 +158,8 @@ def _abso_arms(extended):
             ("NADA-QK", 0., False), ("NADA-WHQK", .5, True)]
     if extended:
         arms.extend([("NADA-WHQK-QKV-only", .5, False),
-                     ("NADA-WHQK-25", .25, True), ("NADA-WHQK-75", .75, True)])
+                     ("NADA-WHQK-25", .25, True), ("NADA-WHQK-75", .75, True),
+                     ("NADA-QK-VWH", "A4B", False)])
     return arms
 
 
@@ -225,7 +226,13 @@ def run_abso_sensitivity(model, tokenizer, args):
                         wh = _unit_mean(layer._nada_diag_importance)
                         importance = wh
                         if is_qkv:
-                            importance = _abso_mix(wh, layer._abso_qk, fraction)
+                            if fraction == "A4B":
+                                if not hasattr(layer, "_nada_v_wh_importance"):
+                                    raise RuntimeError(f"Missing V-only WH sensitivity for {n}")
+                                vwh = _unit_mean(layer._nada_v_wh_importance)
+                                importance = (vwh + _unit_mean(layer._abso_qk)) * .5
+                            else:
+                                importance = _abso_mix(wh, layer._abso_qk, fraction)
                         aq = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
                                        scale_precision="e4m3", observer="lss_wmse")
                         aq.global_scale = original.global_scale.clone()
