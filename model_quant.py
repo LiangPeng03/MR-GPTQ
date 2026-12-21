@@ -410,7 +410,7 @@ def parse_args():
     parser.add_argument("--abso_sensitivity", metavar="OUTPUT_DIR",
                         help="Sub-2B Llama/Qwen3: paired A0/A1/A2/A3 activation PPL, one GPTQ pass.")
     parser.add_argument("--abso_extended", action="store_true",
-                        help="Also evaluate A4 (QKV only), A5/A6 (WH 0.25/0.75), A7 (QK+VWH), A8 (Other-WH-only).")
+                        help="Also evaluate extended ABSO arms A4..A11.")
     parser.add_argument("--abso_select", type=str, default=None,
                         help="Comma-separated ABSO arm IDs to evaluate (e.g. 'A0,A8'); defaults to all.")
     parser.add_argument("--nada_refit_groups", type=int, default=8,

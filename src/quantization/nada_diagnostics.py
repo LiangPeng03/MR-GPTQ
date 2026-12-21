@@ -160,7 +160,10 @@ def _abso_arms(extended):
         arms.extend([("NADA-WHQK-QKV-only", .5, False),
                      ("NADA-WHQK-25", .25, True), ("NADA-WHQK-75", .75, True),
                      ("NADA-QK-VWH", "A4B", False),
-                     ("NADA-WH-Other-only", None, True)])
+                     ("NADA-WH-Other-only", None, True),
+                     ("NADA-QK-VWH-25", ("A4B", .25), False),
+                     ("NADA-QK-VWH-75", ("A4B", .75), False),
+                     ("NADA-QK-VWH-OtherWH", ("A4B", .5), True)])
     return arms
 
 
@@ -242,11 +245,12 @@ def run_abso_sensitivity(model, tokenizer, args):
                         wh = _unit_mean(layer._nada_diag_importance)
                         importance = wh
                         if is_qkv:
-                            if fraction == "A4B":
+                            if fraction == "A4B" or (isinstance(fraction, tuple) and fraction[0] == "A4B"):
                                 if not hasattr(layer, "_nada_v_wh_importance"):
                                     raise RuntimeError(f"Missing V-only WH sensitivity for {n}")
+                                v_frac = .5 if fraction == "A4B" else fraction[1]
                                 vwh = _unit_mean(layer._nada_v_wh_importance)
-                                importance = (vwh + _unit_mean(layer._abso_qk)) * .5
+                                importance = _abso_mix(vwh, _unit_mean(layer._abso_qk), v_frac)
                             else:
                                 importance = _abso_mix(wh, layer._abso_qk, fraction)
                         aq = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
