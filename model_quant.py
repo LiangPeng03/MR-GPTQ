@@ -410,7 +410,9 @@ def parse_args():
     parser.add_argument("--abso_sensitivity", metavar="OUTPUT_DIR",
                         help="Sub-2B Llama/Qwen3: paired A0/A1/A2/A3 activation PPL, one GPTQ pass.")
     parser.add_argument("--abso_extended", action="store_true",
-                        help="Also evaluate A4 (QKV only), A5 and A6 (WH fraction 0.25/0.75).")
+                        help="Also evaluate A4 (QKV only), A5/A6 (WH 0.25/0.75), A7 (QK+VWH), A8 (Other-WH-only).")
+    parser.add_argument("--abso_select", type=str, default=None,
+                        help="Comma-separated ABSO arm IDs to evaluate (e.g. 'A0,A8'); defaults to all.")
     parser.add_argument("--nada_refit_groups", type=int, default=8,
                         help="Maximum weight groups per linear layer updated in one refit sweep.")
     parser.add_argument("--gptq_lazy_group_scales", action="store_true",
@@ -690,6 +692,8 @@ def parse_args():
     args = parser.parse_args()
     if args.abso_extended and not args.abso_sensitivity:
         parser.error("--abso_extended requires --abso_sensitivity OUTPUT_DIR")
+    if args.abso_select and not args.abso_sensitivity:
+        parser.error("--abso_select requires --abso_sensitivity OUTPUT_DIR")
     if sum((args.scalesweep is not None, args.scalesearch, args.permuquant,
             args.nada_wmse is not None)) > 1:
         parser.error("Select one of --scalesweep, --scalesearch, --permuquant, or --nada_wmse.")
