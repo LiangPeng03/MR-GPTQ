@@ -690,19 +690,6 @@ def parse_args():
     args = parser.parse_args()
     if args.abso_extended and not args.abso_sensitivity:
         parser.error("--abso_extended requires --abso_sensitivity OUTPUT_DIR")
-    if args.abso_sensitivity:
-        if (not args.gptq or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
-                or args.w_observer != "mse_n" or args.a_observer != "lss"
-                or args.channel_resort != "channel_cluster" or args.channel_rescale != "gics"
-                or args.transform_class != "identity" or not args.fuse_global_scale
-                or args.quantization_order != "activation" or args.dtype != "bfloat16"
-                or not args.eval_perplexity or args.eval_openllm or args.export_quantized_model
-                or args.validate_realquant_export or args.compile or args.cpu_offload_eval
-                or args.nada_wmse or args.nada_diagnostics or args.dacc_weighted_proxy
-                or args.scalesweep or args.scalesearch or args.permuquant or args.lock_global_scale
-                or args.awq or args.gajs or args.smoothquant_alpha is not None or args.amp):
-            parser.error("--abso_sensitivity requires original NADA GPTQ W4A4 mse_n/lss, "
-                         "channel_cluster + gics, BF16 and PPL only, without other ablations.")
     if sum((args.scalesweep is not None, args.scalesearch, args.permuquant,
             args.nada_wmse is not None)) > 1:
         parser.error("Select one of --scalesweep, --scalesearch, --permuquant, or --nada_wmse.")
@@ -719,6 +706,23 @@ def parse_args():
         args.a_observer = "lss_wmse" if args.nada_wmse == "weight_activation" else "lss"
         print(f"[NADA WMSE] mode={args.nada_wmse} W={args.w_observer} "
               f"A={args.a_observer} global_bound=448")
+    if args.abso_sensitivity:
+        expected_w = "scalesweep_wmse" if args.nada_wmse == "weight" else "mse_n"
+        if (not args.gptq or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
+                or args.nada_wmse not in (None, "weight")
+                or args.w_observer != expected_w or args.a_observer != "lss"
+                or args.channel_resort != "channel_cluster" or args.channel_rescale != "gics"
+                or args.transform_class != "identity" or not args.fuse_global_scale
+                or args.quantization_order != "activation" or args.dtype != "bfloat16"
+                or not args.eval_perplexity or args.eval_openllm or args.export_quantized_model
+                or args.validate_realquant_export or args.compile or args.cpu_offload_eval
+                or args.nada_diagnostics or args.dacc_weighted_proxy
+                or args.nada_global_sweep or args.bitr_power_search
+                or args.weight_group_hessian or args.gptq_lazy_group_scales
+                or args.scalesweep or args.scalesearch or args.permuquant or args.lock_global_scale
+                or args.awq or args.gajs or args.smoothquant_alpha is not None or args.amp):
+            parser.error("--abso_sensitivity requires NADA GPTQ W4A4 (mse_n or --nada_wmse weight) + lss, "
+                         "channel_cluster + gics, BF16 and PPL only, without other ablations.")
     if args.nada_global_sweep and (
         args.nada_wmse != "weight" or not args.fuse_global_scale
         or args.lock_global_scale or args.export_quantized_model

@@ -200,7 +200,8 @@ def run_abso_sensitivity(model, tokenizer, args):
     arms = _abso_arms(extended)
     info = dict(model=args.model_name_or_path, seed=args.seed, samples=args.num_sequences,
                 sequence_length=args.sequence_length, calibration_sha256=args.abso_token_hash,
-                model_sha256=state, activation_global_sha256=globals_hash, weight_observer="mse_n",
+                model_sha256=state, activation_global_sha256=globals_hash,
+                weight_observer=args.w_observer, nada_wmse=getattr(args, "nada_wmse", None),
                 qk="64 causal pairs per sequence, GQA + relative RoPE, no softmax",
                 arms={f"A{i}": dict(method=name, qkv_wh_fraction=fraction, other_wh=other)
                       for i, (name, fraction, other) in enumerate(arms)},
