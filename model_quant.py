@@ -408,7 +408,7 @@ def parse_args():
     parser.add_argument("--nada_diagnostics", type=str, default=None,
                         help="Output directory for fixed-weight activation and post-GPTQ scale diagnostics.")
     parser.add_argument("--abso_sensitivity", metavar="OUTPUT_DIR",
-                        help="Sub-2B Llama/Qwen3: paired A0/A1/A2/A3 activation PPL, one GPTQ pass.")
+                        help="Llama/Qwen3: fixed-weight activation sensitivity PPL comparison, one GPTQ pass.")
     parser.add_argument("--abso_extended", action="store_true",
                         help="Also evaluate extended ABSO arms A4..A11.")
     parser.add_argument("--abso_select", type=str, default=None,
@@ -929,11 +929,8 @@ def main():
         )
 
     model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, **model_load_kwargs)
-    if args.abso_sensitivity and (
-            model.config.model_type, model.config.hidden_size, model.config.num_hidden_layers
-    ) not in {("llama", 576, 30), ("llama", 2048, 16),
-              ("qwen3", 1024, 28), ("qwen3", 2048, 28)}:
-        raise ValueError("Unsupported architecture for the sub-2B ABSO pilot.")
+    if args.abso_sensitivity and model.config.model_type not in {"llama", "qwen3"}:
+        raise ValueError(f"Unsupported architecture for ABSO sensitivity: {model.config.model_type}")
     is_hf_dispatched = args.hf_device_map == "auto"
     if not args.cpu_offload_modules and not is_hf_dispatched:
         model = model.to(device)
