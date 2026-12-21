@@ -167,6 +167,19 @@ def _abso_arms(extended):
     return arms
 
 
+def _abso_sweep_arms():
+    # Ceiling & discrete E4M3 ScaleSweep (-8..+7, global_scale_max=448) diagnostics.
+    # arm_id -> (method, mode, qkv_fraction, other_wh)
+    return {
+        "S0": ("NADA-A16", "a16", None, False),
+        "S1": ("SW-Uniform", "scalesweep_wmse", None, False),
+        "S2": ("SW-WH", "scalesweep_wmse", 1., True),
+        "S3": ("SW-A4", "scalesweep_wmse", .5, False),
+        "S4": ("SW-A9", "scalesweep_wmse", ("A4B", .25), False),
+        "S5": ("SW-A6", "scalesweep_wmse", .75, True),
+    }
+
+
 def _abso_mix(wh, qk, fraction):
     if fraction == 1.:
         return wh
@@ -187,13 +200,33 @@ def run_abso_sensitivity(model, tokenizer, args):
         raise RuntimeError(f"Unexpected projection count: {len(layers)}")
     base = {n: m.act_quantizer for n, m in layers}
     extended = getattr(args, "abso_extended", False)
+    arms = _abso_arms(extended)
+    catalog = {f"A{i}": (name, "lss_wmse", fraction, other)
+               for i, (name, fraction, other) in enumerate(arms)}
+    catalog.update(_abso_sweep_arms())
+    if getattr(args, "abso_select", None):
+        selected_ids = []
+        for token in (t.strip() for t in args.abso_select.split(",") if t.strip()):
+            if token not in catalog:
+                raise ValueError(f"Unknown ABSO arm {token!r}; valid: {sorted(catalog)}")
+            if token not in selected_ids:
+                selected_ids.append(token)
+        if not selected_ids:
+            raise ValueError("Empty --abso_select")
+    else:
+        selected_ids = [f"A{i}" for i in range(len(arms))]
+    run_arms = [(arm_id, catalog[arm_id]) for arm_id in selected_ids]
+    needs_vwh = extended or any(
+        frac == "A4B" or (isinstance(frac, tuple) and frac[0] == "A4B")
+        for _, (_, _, frac, _) in run_arms
+    )
     for n, m in layers:
         if (m._train_mode or base[n].observer.value != "lss" or base[n]._track_global_scale
                 or not hasattr(m, "_nada_diag_importance")):
             raise RuntimeError(f"Expected frozen ABSO and calibrated importance for {n}")
         if hasattr(m, "_abso_qk") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
             raise RuntimeError(f"QK sensitivity assigned to wrong projection: {n}")
-        if extended and hasattr(m, "_nada_v_wh_importance") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
+        if needs_vwh and hasattr(m, "_nada_v_wh_importance") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
             raise RuntimeError(f"V-only WH sensitivity assigned to wrong projection: {n}")
     state = tensor_hash(model.state_dict().items())
     globals_hash = tensor_hash((n, q.global_scale) for n, q in base.items())
@@ -201,26 +234,13 @@ def run_abso_sensitivity(model, tokenizer, args):
     if not all(len(t) for t in tests):
         raise ValueError("Empty PPL evaluation set")
     print("[ABSO] frozen model SHA256:", state, flush=True)
-    arms = _abso_arms(extended)
-    selected = None
-    if getattr(args, "abso_select", None):
-        valid = {f"A{i}": i for i in range(len(arms))}
-        selected = []
-        for token in (t.strip() for t in args.abso_select.split(",") if t.strip()):
-            if token not in valid:
-                raise ValueError(f"Unknown ABSO arm {token!r}; valid: {sorted(valid)}")
-            if valid[token] not in selected:
-                selected.append(valid[token])
-        if not selected:
-            raise ValueError("Empty --abso_select")
-    run_arms = [(i, arms[i]) for i in (selected if selected is not None else range(len(arms)))]
     info = dict(model=args.model_name_or_path, seed=args.seed, samples=args.num_sequences,
                 sequence_length=args.sequence_length, calibration_sha256=args.abso_token_hash,
                 model_sha256=state, activation_global_sha256=globals_hash,
                 weight_observer=args.w_observer, nada_wmse=getattr(args, "nada_wmse", None),
                 qk="64 causal pairs per sequence, GQA + relative RoPE, no softmax",
-                arms={f"A{i}": dict(method=name, qkv_wh_fraction=fraction, other_wh=other)
-                      for i, (name, fraction, other) in run_arms},
+                arms={arm_id: dict(method=name, mode=mode, qkv_wh_fraction=fraction, other_wh=other)
+                      for arm_id, (name, mode, fraction, other) in run_arms},
                 qk_norm_jacobian=model.config.model_type == "qwen3",
                 eval_blocks=[len(t) for t in tests], gpu=torch.cuda.get_device_name(0),
                 torch_version=torch.__version__)
@@ -232,20 +252,24 @@ def run_abso_sensitivity(model, tokenizer, args):
                         + (["delta_WKT2_vs_A3", "delta_C4_vs_A3"] if extended else []))
         results = {}
         try:
-            for arm, (method, fraction, other_wh) in run_arms:
+            for arm_id, (method, mode, fraction, other_wh) in run_arms:
                 cache = {}
                 count = 0
                 for n, layer in layers:
                     original = base[n]
+                    if mode == "a16":
+                        layer.act_quantizer = None
+                        continue
                     layer.act_quantizer = original
                     is_qkv = hasattr(layer, "_abso_qk")
-                    if (is_qkv and fraction is None) or (not is_qkv and not other_wh):
+                    if mode == "lss_wmse" and ((is_qkv and fraction is None) or (not is_qkv and not other_wh)):
                         continue
                     if id(original) not in cache:
                         wh = _unit_mean(layer._nada_diag_importance)
-                        importance = wh
                         if is_qkv:
-                            if fraction == "A4B" or (isinstance(fraction, tuple) and fraction[0] == "A4B"):
+                            if fraction is None:
+                                importance = torch.ones_like(wh)
+                            elif fraction == "A4B" or (isinstance(fraction, tuple) and fraction[0] == "A4B"):
                                 if not hasattr(layer, "_nada_v_wh_importance"):
                                     raise RuntimeError(f"Missing V-only WH sensitivity for {n}")
                                 v_frac = .5 if fraction == "A4B" else fraction[1]
@@ -253,31 +277,43 @@ def run_abso_sensitivity(model, tokenizer, args):
                                 importance = _abso_mix(vwh, _unit_mean(layer._abso_qk), v_frac)
                             else:
                                 importance = _abso_mix(wh, layer._abso_qk, fraction)
-                        aq = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
-                                       scale_precision="e4m3", observer="lss_wmse")
+                        else:
+                            importance = wh if other_wh else torch.ones_like(wh)
+                        q_kwargs = dict(bits=4, format="nvfp", granularity="group", group_size=16,
+                                        scale_precision="e4m3", observer=mode)
+                        if mode == "scalesweep_wmse":
+                            q_kwargs["global_scale_max"] = 448
+                        aq = Quantizer(**q_kwargs)
                         aq.global_scale = original.global_scale.clone()
                         aq._track_global_scale = False
                         aq.importance = importance.to(layer.weight.device)
                         cache[id(original)] = aq
                     layer.act_quantizer = cache[id(original)]
                     count += 1
-                expected = ((3 if fraction is not None else 0)
-                            + (4 if other_wh else 0)) * model.config.num_hidden_layers
+                if mode == "a16":
+                    expected = 0
+                elif mode == "scalesweep_wmse":
+                    expected = 7 * model.config.num_hidden_layers
+                else:
+                    expected = ((3 if fraction is not None else 0)
+                                + (4 if other_wh else 0)) * model.config.num_hidden_layers
                 if count != expected:
-                    raise RuntimeError(f"A{arm}: expected {expected} weighted projections, got {count}")
-                print(f"START A{arm} {method} weighted={count}/{len(layers)}", flush=True)
+                    raise RuntimeError(f"{arm_id}: expected {expected} weighted projections, got {count}")
+                print(f"START {arm_id} {method} weighted={count}/{len(layers)}", flush=True)
                 scores = [compute_perplexity(model, data, batch_size=1) for data in tests]
                 if not all(math.isfinite(v) and v > 0 for v in scores):
                     raise ValueError(f"Invalid PPL: {scores}")
                 if (tensor_hash(model.state_dict().items()) != state or
-                        tensor_hash((n, m.act_quantizer.global_scale) for n, m in layers) != globals_hash):
+                        tensor_hash((n, q.global_scale) for n, q in base.items()) != globals_hash or
+                        (mode != "a16" and
+                         tensor_hash((n, m.act_quantizer.global_scale) for n, m in layers) != globals_hash)):
                     raise RuntimeError("Frozen weights/transforms or global scales changed")
-                results[arm] = scores
-                def delta(index):
-                    return [a - b for a, b in zip(scores, results[index])] if index in results else ["", ""]
-                row = [f"A{arm}", method, count, *scores, *delta(0), *delta(1)]
+                results[arm_id] = scores
+                def delta(key):
+                    return [a - b for a, b in zip(scores, results[key])] if key in results else ["", ""]
+                row = [arm_id, method, count, *scores, *delta("A0"), *delta("A1")]
                 if extended:
-                    row.extend(delta(3))
+                    row.extend(delta("A3"))
                 writer.writerow(row)
                 out.flush()
                 print("[ABSO RESULT]", *row, flush=True)

@@ -412,7 +412,7 @@ def parse_args():
     parser.add_argument("--abso_extended", action="store_true",
                         help="Also evaluate extended ABSO arms A4..A11.")
     parser.add_argument("--abso_select", type=str, default=None,
-                        help="Comma-separated ABSO arm IDs to evaluate (e.g. 'A0,A8'); defaults to all.")
+                        help="Comma-separated ABSO arm IDs to evaluate (e.g. 'A0,A8' or 'A0,S0,S1,S2,S3,S4,S5'); defaults to all.")
     parser.add_argument("--nada_refit_groups", type=int, default=8,
                         help="Maximum weight groups per linear layer updated in one refit sweep.")
     parser.add_argument("--gptq_lazy_group_scales", action="store_true",
