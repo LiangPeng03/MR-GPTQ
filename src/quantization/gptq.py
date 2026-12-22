@@ -1461,9 +1461,10 @@ def gptq_quantization(
                     max_val = layer.weight.abs().max().to(torch.float32).view(1)
                     fp16_global_scales[layer_name] = FP8_E4M3_MAX * FP4_E2M1_MAX * get_reciprocal(max_val)
 
+        collect_abso = bool(getattr(args, "abso_sensitivity", None) or getattr(args, "nada_bilinear_abso", False))
         # Capture pre-GICS down_proj column norms (already aligned with down_perm on gate/up rows).
         pre_down_col_sq = None
-        if getattr(args, "abso_sensitivity", None):
+        if collect_abso:
             pre_down_col_sq = block.mlp.down_proj.weight.detach().float().square().sum(0)
 
         # --- NEW: Transform all weights BEFORE calibration ---
@@ -1486,7 +1487,7 @@ def gptq_quantization(
             [block.mlp.down_proj],
         ):
             set_scalesweep_activation_importance(linears)
-            if getattr(args, "nada_diagnostics", None) or getattr(args, "abso_sensitivity", None):
+            if getattr(args, "nada_diagnostics", None) or collect_abso:
                 importance = sum(layer.weight.detach().float().square().sum(0)
                                  for layer in linears) / sum(layer.weight.shape[0] for layer in linears)
                 for layer in linears:
@@ -1606,7 +1607,7 @@ def gptq_quantization(
                 layer._train_mode = False
 
         # 5. Process calibration data (Collects Hessian aligned with rotated weights)
-        if getattr(args, "abso_sensitivity", None):
+        if collect_abso:
             from .nada_diagnostics import QKSensitivity, SwiGLUSensitivity
             pilot = QKSensitivity(block.self_attn, args.seed + block_idx)
             hooks["pilot_rope"] = block.self_attn.register_forward_pre_hook(
@@ -1626,7 +1627,7 @@ def gptq_quantization(
                 block(*to(inp_args, device=device), **to(inp_kwargs, device=device))
         
         # --- NEW: AWQ SEARCH & FUSION ---
-        if getattr(args, "abso_sensitivity", None):
+        if collect_abso:
             pilot.finish(args.num_sequences)
             mlp_pilot.finish(args.num_sequences)
             del pilot, mlp_pilot, pre_down_col_sq

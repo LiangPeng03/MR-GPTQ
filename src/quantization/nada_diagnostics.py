@@ -285,6 +285,43 @@ def _abso_mix(wh, qk, fraction):
 
 
 @torch.no_grad()
+def apply_abso_m2(model):
+    """Install frozen M2 (QKV=100% QK, Gate/Up=100% SwiGLU, O/Down=Uniform) lss_wmse quantizers."""
+    layers = [(n, m) for n, m in model.named_modules() if isinstance(m, QLinear)]
+    if len(layers) != 7 * model.config.num_hidden_layers:
+        raise RuntimeError(f"Unexpected projection count: {len(layers)}")
+    cache = {}
+    count = 0
+    for n, layer in layers:
+        original = layer.act_quantizer
+        if (layer._train_mode or original is None
+                or original.observer.value != "lss" or original._track_global_scale):
+            raise RuntimeError(f"Expected frozen LSS activation quantizer on {n}")
+        is_qkv = hasattr(layer, "_abso_qk")
+        is_gate_up = hasattr(layer, "_abso_swiglu")
+        if is_qkv != n.endswith((".q_proj", ".k_proj", ".v_proj")):
+            raise RuntimeError(f"QK sensitivity assigned to wrong projection: {n}")
+        if is_gate_up != n.endswith((".gate_proj", ".up_proj")):
+            raise RuntimeError(f"SwiGLU sensitivity assigned to wrong projection: {n}")
+        if not (is_qkv or is_gate_up):
+            continue
+        if id(original) not in cache:
+            importance = _unit_mean(layer._abso_qk if is_qkv else layer._abso_swiglu)
+            aq = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
+                           scale_precision="e4m3", observer="lss_wmse")
+            aq.global_scale = original.global_scale.clone()
+            aq._track_global_scale = False
+            aq.importance = importance.to(layer.weight.device)
+            cache[id(original)] = aq
+        layer.act_quantizer = cache[id(original)]
+        count += 1
+    expected = 5 * model.config.num_hidden_layers
+    if count != expected:
+        raise RuntimeError(f"M2: expected {expected} weighted projections, got {count}")
+    print(f"[ABSO M2] Installed bilinear weighted ABSO on {count}/{len(layers)} projections.", flush=True)
+
+
+@torch.no_grad()
 def run_abso_sensitivity(model, tokenizer, args):
     """One fixed-weight A0/A1/A2/A3 pilot. No model files are written."""
     from ..metrics.perplexity import compute_perplexity

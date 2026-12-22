@@ -413,6 +413,8 @@ def parse_args():
                         help="Also evaluate extended ABSO arms A4..A11.")
     parser.add_argument("--abso_select", type=str, default=None,
                         help="Comma-separated ABSO arm IDs to evaluate (e.g. 'A0,A8' or 'A0,S0,S1,S2,S3,S4,S5'); defaults to all.")
+    parser.add_argument("--nada_bilinear_abso", action="store_true",
+                        help="Apply M2 (QKV=QK + Gate/Up=SwiGLU) weighted ABSO after quantization for PPL/OpenLLM eval.")
     parser.add_argument("--nada_refit_groups", type=int, default=8,
                         help="Maximum weight groups per linear layer updated in one refit sweep.")
     parser.add_argument("--gptq_lazy_group_scales", action="store_true",
@@ -727,6 +729,12 @@ def parse_args():
                 or args.awq or args.gajs or args.smoothquant_alpha is not None or args.amp):
             parser.error("--abso_sensitivity requires NADA GPTQ W4A4 (mse_n or --nada_wmse weight) + lss, "
                          "channel_cluster + gics, BF16 and PPL only, without other ablations.")
+    if args.nada_bilinear_abso:
+        if (args.abso_sensitivity or args.nada_diagnostics or not args.gptq
+                or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
+                or args.a_observer != "lss" or args.transform_class != "identity"
+                or args.export_quantized_model or args.validate_realquant_export):
+            parser.error("--nada_bilinear_abso requires GPTQ NVFP4 W4A4 with activation lss (no export/abso_sensitivity).")
     if args.nada_global_sweep and (
         args.nada_wmse != "weight" or not args.fuse_global_scale
         or args.lock_global_scale or args.export_quantized_model
@@ -929,7 +937,7 @@ def main():
         )
 
     model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, **model_load_kwargs)
-    if args.abso_sensitivity and model.config.model_type not in {"llama", "qwen3"}:
+    if (args.abso_sensitivity or args.nada_bilinear_abso) and model.config.model_type not in {"llama", "qwen3"}:
         raise ValueError(f"Unsupported architecture for ABSO sensitivity: {model.config.model_type}")
     is_hf_dispatched = args.hf_device_map == "auto"
     if not args.cpu_offload_modules and not is_hf_dispatched:
@@ -1089,6 +1097,10 @@ def main():
         from src.quantization.nada_diagnostics import run_diagnostics
         run_diagnostics(model, tokenizer, args)
         return
+
+    if args.nada_bilinear_abso:
+        from src.quantization.nada_diagnostics import apply_abso_m2
+        apply_abso_m2(model)
 
     if args.eval_perplexity:
         eval_data = get_wikitext2(tokenizer, args.sequence_length)
