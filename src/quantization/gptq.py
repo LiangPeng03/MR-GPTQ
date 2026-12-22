@@ -1461,6 +1461,11 @@ def gptq_quantization(
                     max_val = layer.weight.abs().max().to(torch.float32).view(1)
                     fp16_global_scales[layer_name] = FP8_E4M3_MAX * FP4_E2M1_MAX * get_reciprocal(max_val)
 
+        # Capture pre-GICS down_proj column norms (already aligned with down_perm on gate/up rows).
+        pre_down_col_sq = None
+        if getattr(args, "abso_sensitivity", None):
+            pre_down_col_sq = block.mlp.down_proj.weight.detach().float().square().sum(0)
+
         # --- NEW: Transform all weights BEFORE calibration ---
         # This ensures the model forward pass (if any) uses pre-transformed weights, 
         # and more importantly, that GPTQ handles are initialized with rotated weights.
@@ -1602,11 +1607,16 @@ def gptq_quantization(
 
         # 5. Process calibration data (Collects Hessian aligned with rotated weights)
         if getattr(args, "abso_sensitivity", None):
-            from .nada_diagnostics import QKSensitivity
+            from .nada_diagnostics import QKSensitivity, SwiGLUSensitivity
             pilot = QKSensitivity(block.self_attn, args.seed + block_idx)
             hooks["pilot_rope"] = block.self_attn.register_forward_pre_hook(
                 pilot.capture_rope, with_kwargs=True)
             hooks["pilot_qk"] = block.self_attn.q_proj.register_forward_pre_hook(pilot.collect)
+            mlp_pilot = SwiGLUSensitivity(
+                block.mlp, pre_down_col_sq, args.seed + block_idx, block_idx,
+                hidden_act=getattr(model.config, "hidden_act", "silu"),
+            )
+            hooks["pilot_swiglu"] = block.mlp.gate_proj.register_forward_pre_hook(mlp_pilot.collect)
         device_type = torch.accelerator.current_accelerator().type if hasattr(torch, "accelerator") else "cuda"
         for inp_args, inp_kwargs in zip(input_args, input_kwargs):
             inp_kwargs["use_cache"] = False
@@ -1618,7 +1628,8 @@ def gptq_quantization(
         # --- NEW: AWQ SEARCH & FUSION ---
         if getattr(args, "abso_sensitivity", None):
             pilot.finish(args.num_sequences)
-            del pilot
+            mlp_pilot.finish(args.num_sequences)
+            del pilot, mlp_pilot, pre_down_col_sq
         if getattr(args, "awq", 0) > 0 or getattr(args, "gajs", False):
             from .awq import run_awq_search
             from ..transforms.transforms import CompositeTransform, DiagonalScaleTransform

@@ -119,6 +119,84 @@ class QKSensitivity:
               f"heads={self.wq.shape[0]} kv_heads={self.wk.shape[0]}", flush=True)
 
 
+def _swiglu_energy(x, wg, wu, down_col_sq, bg=None, bu=None):
+    """Per-channel diagonal of SwiGLU MLP output Jacobian weighted by ||W_down[:, r]||^2.
+
+    For z_r = SiLU(a_r) * b_r with a = W_gate x, b = W_up x:
+      dz_r/dx_j = (SiLU'(a_r) * b_r) * W_gate[r,j] + SiLU(a_r) * W_up[r,j].
+    Returns sum_{t, r} down_col_sq[r] * (dz_{t,r}/dx_{t,j})^2, including the exact gate-up cross term.
+    """
+    a = F.linear(x, wg, bg)
+    b = F.linear(x, wu, bu)
+    sig = torch.sigmoid(a)
+    g_up = a * sig
+    g_gate = (sig * (1.0 + a * (1.0 - sig))) * b
+    d_gg = down_col_sq * g_gate.square().sum(0)
+    d_uu = down_col_sq * g_up.square().sum(0)
+    d_gu = down_col_sq * (g_gate * g_up).sum(0)
+    return (d_gg @ wg.square()) + (d_uu @ wu.square()) + 2.0 * (d_gu @ (wg * wu))
+
+
+class SwiGLUSensitivity:
+    """Calibration only: SwiGLU MLP bilinear Jacobian weighted by pre-GICS W_down column norms."""
+    def __init__(self, mlp, down_col_sq, seed, layer_idx, hidden_act="silu", tokens_per_seq=256):
+        if hidden_act != "silu":
+            raise ValueError(f"SwiGLUSensitivity requires silu activation, got {hidden_act!r}")
+        if down_col_sq is None or down_col_sq.numel() != mlp.gate_proj.out_features:
+            raise ValueError("Invalid pre-transform down_proj column norm vector")
+        self.mlp = mlp
+        self.down_col_sq = down_col_sq.detach().float()
+        self.generator = torch.Generator(device="cpu").manual_seed(seed + 10000)
+        self.layer_idx = layer_idx
+        self.tokens_per_seq = tokens_per_seq
+        self.count = 0
+        self.acc_gg = None
+        self.acc_uu = None
+        self.acc_gu = None
+
+    @torch.no_grad()
+    def collect(self, module, inputs):
+        x = inputs[0].detach()
+        flat = x.reshape(-1, x.shape[-1])
+        n = flat.shape[0]
+        k = min(self.tokens_per_seq, n)
+        idx = torch.randint(n, (k,), generator=self.generator).to(flat.device)
+        xs = flat[idx].float()
+        wg = module.weight.detach().float()
+        bg = None if module.bias is None else module.bias.detach().float()
+        wu = self.mlp.up_proj.weight.detach().float()
+        bu = None if self.mlp.up_proj.bias is None else self.mlp.up_proj.bias.detach().float()
+        a = F.linear(xs, wg, bg)
+        b = F.linear(xs, wu, bu)
+        sig = torch.sigmoid(a)
+        g_up = a * sig
+        g_gate = (sig * (1.0 + a * (1.0 - sig))) * b
+        gg = g_gate.square().sum(0)
+        uu = g_up.square().sum(0)
+        gu = (g_gate * g_up).sum(0)
+        self.acc_gg = gg if self.acc_gg is None else self.acc_gg + gg
+        self.acc_uu = uu if self.acc_uu is None else self.acc_uu + uu
+        self.acc_gu = gu if self.acc_gu is None else self.acc_gu + gu
+        self.count += 1
+
+    @torch.no_grad()
+    def finish(self, expected):
+        if self.count != expected:
+            raise RuntimeError(f"SwiGLU calibration captured {self.count} sequences, expected {expected}")
+        wg = self.mlp.gate_proj.weight.detach().float()
+        wu = self.mlp.up_proj.weight.detach().float()
+        dc = self.down_col_sq.to(wg.device)
+        d_gg = dc * self.acc_gg
+        d_uu = dc * self.acc_uu
+        d_gu = dc * self.acc_gu
+        energy = (d_gg @ wg.square()) + (d_uu @ wu.square()) + 2.0 * (d_gu @ (wg * wu))
+        vector = _unit_mean(energy.clamp_min(0)).cpu()
+        for fc in (self.mlp.gate_proj, self.mlp.up_proj):
+            fc._abso_swiglu = vector
+        print(f"[ABSO SwiGLU] layer={self.layer_idx} tokens={self.tokens_per_seq*self.count} "
+              f"d_ff={wg.shape[0]}", flush=True)
+
+
 def validate_abso_sensitivity():
     """Compare the calibration proxy to explicit per-pair logit gradients."""
     with torch.random.fork_rng(devices=[]), torch.enable_grad():
@@ -149,6 +227,18 @@ def validate_abso_sensitivity():
             expected += (gx.square() + gy.square()).sum(0)
         torch.testing.assert_close(got, expected, rtol=2e-5, atol=1e-4)
         print("ABSO Qwen3 QK-Norm/GQA/RoPE gradient check: OK", flush=True)
+        xm = torch.randn(11, 16, requires_grad=True)
+        wg, wu = torch.randn(12, 16), torch.randn(12, 16)
+        wd = torch.randn(10, 12)
+        down_col_sq = wd.square().sum(0)
+        got_m = _swiglu_energy(xm.detach(), wg, wu, down_col_sq)
+        z = F.silu(F.linear(xm, wg)) * F.linear(xm, wu)
+        exp_m = torch.zeros_like(got_m)
+        for r in range(12):
+            (gx,) = torch.autograd.grad(z[:, r].sum(), (xm,), retain_graph=True)
+            exp_m += down_col_sq[r] * gx.square().sum(0)
+        torch.testing.assert_close(got_m, exp_m, rtol=2e-5, atol=1e-4)
+        print("ABSO SwiGLU Jacobian gradient check: OK", flush=True)
 
 
 def _abso_arms(extended):
@@ -168,8 +258,9 @@ def _abso_arms(extended):
 
 
 def _abso_sweep_arms():
-    # Ceiling & discrete E4M3 ScaleSweep (-8..+7, global_scale_max=448) diagnostics.
+    # Ceiling, ScaleSweep (-8..+7, global_scale_max=448), QKV-only transition, and SwiGLU arms.
     # arm_id -> (method, mode, qkv_fraction, other_wh)
+    #   other_wh: False (Uniform), True (all 4 non-QKV WH), "swiglu" (gate/up SwiGLU only)
     return {
         "S0": ("NADA-A16", "a16", None, False),
         "S1": ("SW-Uniform", "scalesweep_wmse", None, False),
@@ -177,6 +268,11 @@ def _abso_sweep_arms():
         "S3": ("SW-A4", "scalesweep_wmse", .5, False),
         "S4": ("SW-A9", "scalesweep_wmse", ("A4B", .25), False),
         "S5": ("SW-A6", "scalesweep_wmse", .75, True),
+        "Q0": ("NADA-QKV-WH-only", "lss_wmse", 1., False),
+        "Q25": ("NADA-QKV-QK25", "lss_wmse", .75, False),
+        "Q75": ("NADA-QKV-QK75", "lss_wmse", .25, False),
+        "M1": ("NADA-SwiGLU-only", "lss_wmse", None, "swiglu"),
+        "M2": ("NADA-QK-SwiGLU", "lss_wmse", 0., "swiglu"),
     }
 
 
@@ -220,6 +316,7 @@ def run_abso_sensitivity(model, tokenizer, args):
         frac == "A4B" or (isinstance(frac, tuple) and frac[0] == "A4B")
         for _, (_, _, frac, _) in run_arms
     )
+    needs_swiglu = any(other == "swiglu" for _, (_, _, _, other) in run_arms)
     for n, m in layers:
         if (m._train_mode or base[n].observer.value != "lss" or base[n]._track_global_scale
                 or not hasattr(m, "_nada_diag_importance")):
@@ -228,6 +325,8 @@ def run_abso_sensitivity(model, tokenizer, args):
             raise RuntimeError(f"QK sensitivity assigned to wrong projection: {n}")
         if needs_vwh and hasattr(m, "_nada_v_wh_importance") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
             raise RuntimeError(f"V-only WH sensitivity assigned to wrong projection: {n}")
+        if needs_swiglu and hasattr(m, "_abso_swiglu") != n.endswith((".gate_proj", ".up_proj")):
+            raise RuntimeError(f"SwiGLU sensitivity assigned to wrong projection: {n}")
     state = tensor_hash(model.state_dict().items())
     globals_hash = tensor_hash((n, q.global_scale) for n, q in base.items())
     tests = [get_wikitext2(tokenizer, args.sequence_length), get_c4_eval(tokenizer, args.sequence_length)]
@@ -262,8 +361,12 @@ def run_abso_sensitivity(model, tokenizer, args):
                         continue
                     layer.act_quantizer = original
                     is_qkv = hasattr(layer, "_abso_qk")
-                    if mode == "lss_wmse" and ((is_qkv and fraction is None) or (not is_qkv and not other_wh)):
-                        continue
+                    is_gate_up = hasattr(layer, "_abso_swiglu")
+                    if mode == "lss_wmse":
+                        if is_qkv and fraction is None:
+                            continue
+                        if not is_qkv and not (other_wh is True or (other_wh == "swiglu" and is_gate_up)):
+                            continue
                     if id(original) not in cache:
                         wh = _unit_mean(layer._nada_diag_importance)
                         if is_qkv:
@@ -277,8 +380,10 @@ def run_abso_sensitivity(model, tokenizer, args):
                                 importance = _abso_mix(vwh, _unit_mean(layer._abso_qk), v_frac)
                             else:
                                 importance = _abso_mix(wh, layer._abso_qk, fraction)
+                        elif other_wh == "swiglu" and is_gate_up:
+                            importance = _unit_mean(layer._abso_swiglu)
                         else:
-                            importance = wh if other_wh else torch.ones_like(wh)
+                            importance = wh if other_wh is True else torch.ones_like(wh)
                         q_kwargs = dict(bits=4, format="nvfp", granularity="group", group_size=16,
                                         scale_precision="e4m3", observer=mode)
                         if mode == "scalesweep_wmse":
@@ -295,8 +400,9 @@ def run_abso_sensitivity(model, tokenizer, args):
                 elif mode == "scalesweep_wmse":
                     expected = 7 * model.config.num_hidden_layers
                 else:
+                    other_count = 4 if other_wh is True else (2 if other_wh == "swiglu" else 0)
                     expected = ((3 if fraction is not None else 0)
-                                + (4 if other_wh else 0)) * model.config.num_hidden_layers
+                                + other_count) * model.config.num_hidden_layers
                 if count != expected:
                     raise RuntimeError(f"{arm_id}: expected {expected} weighted projections, got {count}")
                 print(f"START {arm_id} {method} weighted={count}/{len(layers)}", flush=True)
