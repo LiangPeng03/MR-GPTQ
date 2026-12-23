@@ -721,7 +721,7 @@ def parse_args():
                 or args.transform_class != "identity" or not args.fuse_global_scale
                 or args.quantization_order != "activation" or args.dtype != "bfloat16"
                 or not args.eval_perplexity or args.eval_openllm or args.export_quantized_model
-                or args.validate_realquant_export or args.compile or args.cpu_offload_eval
+                or args.validate_realquant_export or args.compile
                 or args.nada_diagnostics or args.dacc_weighted_proxy
                 or args.nada_global_sweep or args.bitr_power_search
                 or args.weight_group_hessian or args.gptq_lazy_group_scales
