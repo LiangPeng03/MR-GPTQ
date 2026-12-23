@@ -90,6 +90,7 @@ class QLinear(nn.Linear):
 
         return F.linear(x, weight, bias)
 
+    @torch.no_grad()
     def fix_parametrization(
         self, 
         in_transform: BaseTransform = None, 
@@ -112,24 +113,18 @@ class QLinear(nn.Linear):
             if orig_track and hasattr(self.weight_quantizer, "scale_precision") and self.weight_quantizer.scale_precision.value == "e4m3":
                 from .quant_ops import FP8_E4M3_MAX, FP4_E2M1_MAX
                 from .quantizer import get_reciprocal
-                max_val = weight.abs().max().to(torch.float32).view(1)
+                max_val = weight.detach().abs().max().to(torch.float32).view(1)
                 current_global_scale = self.weight_quantizer.global_scale_max * FP4_E2M1_MAX * get_reciprocal(max_val)
                 self.weight_quantizer.global_scale = torch.minimum(self.weight_quantizer.global_scale.to(weight.device), current_global_scale)
                 self.weight_quantizer._track_global_scale = False
                 
             chunk_size = 256
-            w_scales_list = []
-            w_zeros_list = []
+            q_chunks = []
             for i in range(0, weight.shape[0], chunk_size):
                 chunk = weight[i:i+chunk_size]
                 s, z = self.weight_quantizer.get_quantization_params(chunk)
-                w_scales_list.append(s)
-                if z is not None:
-                    w_zeros_list.append(z)
-            w_scales = torch.cat(w_scales_list, dim=0)
-            w_zeros = torch.cat(w_zeros_list, dim=0) if w_zeros_list else None
-            
-            weight = self.weight_quantizer(weight, w_scales, w_zeros)
+                q_chunks.append(self.weight_quantizer(chunk, s, z))
+            weight = torch.cat(q_chunks, dim=0)
             self.weight_quantizer._track_global_scale = False
 
         if self.act_quantizer is not None:

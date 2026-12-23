@@ -95,6 +95,7 @@ def _validate_saved_nvfp4_layer(
     return max_abs, mean_abs
 
 
+@torch.no_grad()
 def rtn_quantization(
     model: AutoModelForCausalLM, 
     calibration_data: List[torch.Tensor],
@@ -900,7 +901,8 @@ def rtn_quantization(
         quantized_mlp.load_state_dict(block.mlp.state_dict(), strict=False)
         block.self_attn = quantized_attn
         block.mlp = quantized_mlp
-        block = block.to(device=device, dtype=orig_dtype)  
+        block = block.to(device=device, dtype=orig_dtype)
+        block.requires_grad_(False)
 
         # 3. Global scale collection for NVFP
         if args.scale_precision in ["e4m3", ScalePrecision.E4M3]:
@@ -909,7 +911,7 @@ def rtn_quantization(
                     # Weights are unrotated at this point, so this naturally captures the unrotated weight global scale.
                     if layer.weight_quantizer is not None:
                         # Compute global_scale directly from max abs (avoids expensive get_quantization_params MSE search)
-                        max_val = layer.weight.abs().max().to(torch.float32).view(1)
+                        max_val = layer.weight.detach().abs().max().to(torch.float32).view(1)
                         layer.weight_quantizer.global_scale = layer.weight_quantizer.global_scale_max * FP4_E2M1_MAX * get_reciprocal(max_val)
                         layer.weight_quantizer._track_global_scale = False
                     
