@@ -1041,6 +1041,12 @@ def rtn_quantization(
                             "weight_global_scale": weight_global_scale.clone(),
                             "act_global_scale": act_global_scale.clone()
                         }
+                        if (layer.act_quantizer is not None
+                                and layer.act_quantizer.observer.value == "scalesweep_wmse"):
+                            importance = layer.act_quantizer.importance
+                            if importance is None:
+                                raise RuntimeError(f"Missing ScaleSweep importance: {layer_key}")
+                            saved_layer["act_importance"] = importance.detach().float().cpu().clone()
                         if args.export_quantized_model == "realquant":
                             quantized_state_dict[layer_key] = saved_layer
                         if args.validate_realquant_export:

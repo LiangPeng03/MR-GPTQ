@@ -73,21 +73,37 @@ def reference(x, gamma, importance, kind):
     return packed, scales
 
 
-def abso_reference(x, gamma, rounds=1):
+def _normalize_wlss_importance(importance):
     import torch
-    # BF16 boundaries match the existing ABSO CUDA operator.
+    grouped = importance.detach().float().reshape(-1, 16)
+    gmax = grouped.amax(-1, keepdim=True)
+    return torch.where(
+        gmax > 0,
+        grouped / gmax.clamp_min(torch.finfo(torch.float32).tiny),
+        torch.ones_like(grouped),
+    ).reshape(-1).contiguous()
+
+
+def abso_reference(x, gamma, rounds=1, importance=None):
+    import torch
+    # BF16 boundaries match the existing ABSO CUDA operator and Quantizer.LSS_WMSE.
     grouped = x.reshape(x.shape[0], -1, 16)
     a = grouped.abs()
     initial = (a.amax(-1, keepdim=True) / 6).to(x.dtype)
     raw = initial
+    weights = None if importance is None else _normalize_wlss_importance(importance).reshape(1, -1, 16)
     for _ in range(rounds):
         safe = torch.where(raw == 0, torch.ones_like(raw), raw)
         normalized = (a / safe).to(x.dtype)
         z = normalized.float()
         g = torch.where(z > 5, 6, torch.where(z >= 3.5, 4,
                         torch.where(z >= 1.75, z.round(), (z * 2).round() * .5))).to(x.dtype)
-        numerator = (a * g).sum(-1, keepdim=True)
-        denominator = (g * g).sum(-1, keepdim=True)
+        if weights is not None:
+            numerator = ((a * g).float() * weights).sum(-1, keepdim=True).to(x.dtype)
+            denominator = ((g * g).float() * weights).sum(-1, keepdim=True).to(x.dtype)
+        else:
+            numerator = (a * g).sum(-1, keepdim=True)
+            denominator = (g * g).sum(-1, keepdim=True)
         raw = torch.where(denominator > 0,
                           numerator / torch.where(denominator == 0, 1, denominator),
                           initial if rounds == 1 else torch.ones_like(initial))
@@ -126,15 +142,16 @@ def main(argv=None):
     torch.manual_seed(args.seed)
     torch.set_grad_enabled(False)
     gamma = torch.tensor([64.], device="cuda", dtype=torch.float32)
-    names = ["AbsMax_Triton_fused", "ABSO_Triton_fused", "ABSO_Triton_fused_3round", "ABSO_CUDA_identity", "4o6_MSE_Triton_adapted", "ScaleSearch_Triton_adapted",
+    names = ["AbsMax_Triton_fused", "ABSO_Triton_fused", "ABSO_Weighted_Triton_fused", "ABSO_Triton_fused_3round", "ABSO_CUDA_identity", "4o6_MSE_Triton_adapted", "ScaleSearch_Triton_adapted",
              "ScaleSweep_MSE_Triton", "ScaleSweep_WMSE_Triton"]
-    kinds = dict(zip(names, ["absmax", "abso_fused", "abso_3round", "abso", "4o6", "search", "sweep_mse", "sweep_wmse"]))
+    kinds = dict(zip(names, ["absmax", "abso_fused", "abso_wmse_fused", "abso_3round", "abso", "4o6", "search", "sweep_mse", "sweep_wmse"]))
     if args.methods is not None:
         if len(set(args.methods)) != len(args.methods) or any(n not in kinds for n in args.methods):
             raise ValueError("Unknown or duplicate method name")
         names = args.methods
 
     def make(kind, x, importance):
+        norm_imp = _normalize_wlss_importance(importance) if kind == "abso_wmse_fused" else None
         def call():
             if kind == "abso":
                 q, s = nvfp4_lss_quant_identity(x, gamma)
@@ -142,6 +159,8 @@ def main(argv=None):
                 q, s = impl.absmax_fused_quantize(x, gamma)
             elif kind == "abso_fused":
                 q, s = impl.abso_fused_quantize(x, gamma)
+            elif kind == "abso_wmse_fused":
+                q, s = impl.abso_fused_quantize(x, gamma, rounds=1, importance=norm_imp)
             elif kind == "abso_3round":
                 q, s = impl.abso_fused_quantize(x, gamma, rounds=3)
             else:
@@ -162,7 +181,15 @@ def main(argv=None):
         for name in names:
             kind = kinds[name]
             actual = make(kind, x, importance)()
-            expected_q, expected_s = abso_reference(x, gamma, {"absmax": 0, "abso_3round": 3}.get(kind, 1)) if kind in ("absmax", "abso", "abso_fused", "abso_3round") else reference(x, gamma, importance, kind)
+            expected_q, expected_s = (
+                abso_reference(
+                    x, gamma,
+                    {"absmax": 0, "abso_3round": 3}.get(kind, 1),
+                    importance if kind == "abso_wmse_fused" else None,
+                )
+                if kind in ("absmax", "abso", "abso_fused", "abso_wmse_fused", "abso_3round")
+                else reference(x, gamma, importance, kind)
+            )
             if not torch.equal(actual[0], expected_q):
                 mismatch = actual[0] != expected_q
                 def canonical_zero_bytes(value):
@@ -213,6 +240,28 @@ def main(argv=None):
             assert torch.equal(old[1].view(torch.uint8), captured[1].view(torch.uint8)), (m, k, "fused graph FP8 bytes")
             print(f"ABSO_FUSION_BITEXACT_OK M={m} K={k} eager/graph", flush=True)
             del x, old, new, captured, check_graph
+            if "abso_wmse_fused" in [kinds[name] for name in names]:
+                xw = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+                xw[:, :16] = 0
+                xw[:, 16:32] *= 10000
+                xw[:, 32:48] *= .0001
+                imp_w = torch.exp(torch.linspace(-3, 3, k, device="cuda"))
+                imp_w[:16] = 0.0
+                norm_imp_w = _normalize_wlss_importance(imp_w)
+                expected_qw, expected_sw = abso_reference(xw, gamma, rounds=1, importance=imp_w)
+                actualw = impl.abso_fused_quantize(xw, gamma, rounds=1, importance=norm_imp_w)
+                assert torch.equal(actualw[0], expected_qw), (m, k, "Weighted ABSO FP4 bytes")
+                assert torch.equal(actualw[1].view(torch.uint8), expected_sw.view(torch.uint8)), (m, k, "Weighted ABSO FP8 bytes")
+                torch.cuda.synchronize()
+                graphw = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graphw):
+                    capturedw = impl.abso_fused_quantize(xw, gamma, rounds=1, importance=norm_imp_w)
+                graphw.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(capturedw[0], expected_qw), (m, k, "Weighted ABSO graph FP4 bytes")
+                assert torch.equal(capturedw[1].view(torch.uint8), expected_sw.view(torch.uint8)), (m, k, "Weighted ABSO graph FP8 bytes")
+                print(f"ABSO_WEIGHTED_BITEXACT_OK M={m} K={k} eager/graph", flush=True)
+                del xw, imp_w, norm_imp_w, expected_qw, expected_sw, actualw, capturedw, graphw
             if "abso_3round" in [kinds[name] for name in names]:
                 x3 = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
                 x3[:, :16] = 0
@@ -312,7 +361,7 @@ def main(argv=None):
                                   reserved_extra_bytes=reserved_extra,
                                   retained_after_setup_bytes=retained,
                                   memory_scope="capture_and_initial_replay" if mode=="graph" else "single_eager_call",
-                                  persistent_importance_bytes=importance.numel()*4 if kinds[name]=="sweep_wmse" else 0)
+                                  persistent_importance_bytes=importance.numel()*4 if kinds[name] in ("sweep_wmse", "abso_wmse_fused") else 0)
                     rows.append(record)
                     print(json.dumps(record), flush=True)
                     with (output / "summary.csv").open("w", newline="") as handle:

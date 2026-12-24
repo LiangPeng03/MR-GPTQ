@@ -1821,6 +1821,28 @@ def gptq_quantization(
                             if importance is None:
                                 raise RuntimeError(f"Missing ScaleSweep importance: {layer_key}")
                             saved_layer["act_importance"] = importance.detach().float().cpu().clone()
+                        elif getattr(args, "nada_bilinear_abso", False):
+                            layer_mod = gptq_handle.layer
+                            if hasattr(layer_mod, "_abso_qk"):
+                                raw_imp = layer_mod._abso_qk.detach().float().cpu()
+                                raw_imp = raw_imp / raw_imp.mean().clamp_min(1e-12)
+                            elif hasattr(layer_mod, "_abso_swiglu"):
+                                raw_imp = layer_mod._abso_swiglu.detach().float().cpu()
+                                raw_imp = raw_imp / raw_imp.mean().clamp_min(1e-12)
+                            else:
+                                raw_imp = torch.ones(layer_mod.in_features, dtype=torch.float32)
+                            if raw_imp.numel() != layer_mod.in_features:
+                                raise RuntimeError(f"M2 act_importance size mismatch: {layer_key}")
+                            if not torch.isfinite(raw_imp).all() or (raw_imp < 0).any():
+                                raise RuntimeError(f"Invalid M2 act_importance: {layer_key}")
+                            grouped = raw_imp.reshape(-1, args.a_group_size)
+                            gmax = grouped.amax(-1, keepdim=True)
+                            norm_imp = torch.where(
+                                gmax > 0,
+                                grouped / gmax.clamp_min(torch.finfo(torch.float32).tiny),
+                                torch.ones_like(grouped),
+                            ).reshape(-1).contiguous()
+                            saved_layer["act_importance"] = norm_imp
                         quantized_state_dict[layer_key] = saved_layer
                         if args.validate_realquant_export:
                             max_abs, mean_abs = _validate_saved_nvfp4_layer(

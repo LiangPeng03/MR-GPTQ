@@ -232,13 +232,16 @@ def export_quantized_model(model, quantized_state_dict, non_quantized_state_dict
         json.dump({"metadata": {}, "weight_map": safetensors_index}, f)
 
     # Add quantization metadata
+    export_a_observer = "lss_wmse" if getattr(args, "nada_bilinear_abso", False) else args.a_observer
     config.quantization_config = prepare_quantization_config(
         args.hadamard_group_size,
         args.format,
         pseudoquantization=(args.export_quantized_model == "pseudoquant"),
-        activation_observer=args.a_observer,
+        activation_observer=export_a_observer,
         identity_transform=(args.transform_class == "identity"),
     )
+    if getattr(args, "nada_bilinear_abso", False):
+        config.quantization_config["nada_bilinear_abso"] = True
     if getattr(args, "nada_wmse", None):
         config.quantization_config.update({
             "nada_wmse": args.nada_wmse,
@@ -733,8 +736,11 @@ def parse_args():
         if (args.abso_sensitivity or args.nada_diagnostics or not args.gptq
                 or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
                 or args.a_observer != "lss" or args.transform_class != "identity"
-                or args.export_quantized_model or args.validate_realquant_export):
-            parser.error("--nada_bilinear_abso requires GPTQ NVFP4 W4A4 with activation lss (no export/abso_sensitivity).")
+                or (args.export_quantized_model and args.export_quantized_model != "realquant")
+                or ((args.export_quantized_model or args.validate_realquant_export)
+                    and (not args.fuse_global_scale or args.hadamard_group_size != 16))):
+            parser.error("--nada_bilinear_abso requires GPTQ NVFP4 W4A4 with activation lss and identity transform "
+                         "(realquant export also requires --fuse_global_scale --hadamard_group_size 16).")
     if args.nada_global_sweep and (
         args.nada_wmse != "weight" or not args.fuse_global_scale
         or args.lock_global_scale or args.export_quantized_model
@@ -793,13 +799,14 @@ def parse_args():
             if ((args.a_observer not in {"scalesweep_mse", "scalesweep_wmse"}
                  and not hybrid_weight_export)
                     or args.w_observer not in {"scalesweep_mse", "scalesweep_wmse"}
-                    or args.export_quantized_model != "realquant" or not args.gptq
+                    or args.export_quantized_model != "realquant"
+                    or (hybrid_weight_export and not args.gptq)
                     or args.transform_class != "identity" or not args.fuse_global_scale
                     or args.hadamard_group_size != 16):
                 parser.error(
                     "ScaleSweep vLLM export requires W/A ScaleSweep observers "
-                    "(or --nada_wmse weight with activation LSS), "
-                    "--gptq --export_quantized_model realquant "
+                    "(or --gptq --nada_wmse weight with activation LSS), "
+                    "--export_quantized_model realquant "
                     "--transform_class identity --hadamard_group_size 16 --fuse_global_scale."
                 )
         print(f"FP8 scale-search observers: weights={args.w_observer}, activations={args.a_observer}")
