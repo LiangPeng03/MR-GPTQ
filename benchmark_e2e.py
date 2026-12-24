@@ -160,6 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.30)
     parser.add_argument("--fp16-gpu-memory-utilization", type=float, default=None,
                         help="Optional GPU memory utilization used only for fp16.")
+    parser.add_argument("--num-gpu-blocks-override", type=int, default=None,
+                        help="Override vLLM KV-cache GPU block count so every method uses identical KV cache.")
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--nvml-interval-ms", type=float, default=20.0)
     parser.add_argument("--cooldown-seconds", type=float, default=5.0)
@@ -226,6 +228,11 @@ def validate_args(args: argparse.Namespace) -> None:
         and not 0 < args.fp16_gpu_memory_utilization <= 1
     ):
         raise ValueError("fp16-gpu-memory-utilization must be in (0, 1]")
+    if (
+        args.num_gpu_blocks_override is not None
+        and args.num_gpu_blocks_override <= 0
+    ):
+        raise ValueError("num-gpu-blocks-override must be positive")
     if args.max_num_batched_tokens < args.input_tokens:
         raise ValueError("max-num-batched-tokens must be >= input-tokens")
 
@@ -277,6 +284,8 @@ def child_command(
         "--seed",
         str(args.seed),
     ]
+    if args.num_gpu_blocks_override is not None:
+        command.extend(["--num-gpu-blocks-override", str(args.num_gpu_blocks_override)])
     if args.skip_smoke:
         command.append("--skip-smoke")
     if args.quantization:
@@ -464,6 +473,8 @@ def child_main(args: argparse.Namespace) -> int:
             "cudagraph_mode": "FULL_DECODE_ONLY",
         }
 
+    if args.num_gpu_blocks_override is not None:
+        compilation_kwargs["num_gpu_blocks_override"] = args.num_gpu_blocks_override
     monitor.start()
     load_started = time.perf_counter()
     llm = LLM(
@@ -647,6 +658,7 @@ def child_main(args: argparse.Namespace) -> int:
             "decode_cudagraph_only": args.decode_cudagraph_only,
             "compilation_config": compilation_kwargs.get("compilation_config"),
             "gpu_memory_utilization": args.gpu_memory_utilization,
+            "num_gpu_blocks_override": args.num_gpu_blocks_override,
             "max_num_batched_tokens": args.max_num_batched_tokens,
             "nvml_interval_ms": args.nvml_interval_ms,
         },
