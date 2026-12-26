@@ -418,6 +418,10 @@ def parse_args():
                         help="Comma-separated ABSO arm IDs to evaluate (e.g. 'A0,A8' or 'A0,S0,S1,S2,S3,S4,S5'); defaults to all.")
     parser.add_argument("--nada_bilinear_abso", action="store_true",
                         help="Apply M2 (QKV=QK + Gate/Up=SwiGLU) weighted ABSO after quantization for PPL/OpenLLM eval.")
+    parser.add_argument("--abso_mechanism_eval", metavar="OUTPUT_DIR", default=None,
+                        help="Layer-isolated downstream distortion check (Uniform vs WH vs BASO) on held-out WKT2 & C4.")
+    parser.add_argument("--abso_mechanism_seqs", type=int, default=16,
+                        help="Number of held-out 2048-token sequences per dataset for --abso_mechanism_eval.")
     parser.add_argument("--nada_refit_groups", type=int, default=8,
                         help="Maximum weight groups per linear layer updated in one refit sweep.")
     parser.add_argument("--gptq_lazy_group_scales", action="store_true",
@@ -741,6 +745,13 @@ def parse_args():
                     and (not args.fuse_global_scale or args.hadamard_group_size != 16))):
             parser.error("--nada_bilinear_abso requires GPTQ NVFP4 W4A4 with activation lss and identity transform "
                          "(realquant export also requires --fuse_global_scale --hadamard_group_size 16).")
+    if args.abso_mechanism_eval:
+        if (args.abso_sensitivity or args.nada_diagnostics or args.nada_bilinear_abso
+                or not args.gptq or args.format != "nvfp" or args.w_bits != 4 or args.a_bits != 4
+                or args.a_observer != "lss" or args.transform_class != "identity"
+                or args.export_quantized_model or args.validate_realquant_export
+                or args.eval_openllm):
+            parser.error("--abso_mechanism_eval requires clean GPTQ NVFP4 W4A4 with activation lss and identity transform.")
     if args.nada_global_sweep and (
         args.nada_wmse != "weight" or not args.fuse_global_scale
         or args.lock_global_scale or args.export_quantized_model
@@ -944,7 +955,7 @@ def main():
         )
 
     model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, **model_load_kwargs)
-    if (args.abso_sensitivity or args.nada_bilinear_abso) and model.config.model_type not in {"llama", "qwen3"}:
+    if (args.abso_sensitivity or args.nada_bilinear_abso or args.abso_mechanism_eval) and model.config.model_type not in {"llama", "qwen3"}:
         raise ValueError(f"Unsupported architecture for ABSO sensitivity: {model.config.model_type}")
     is_hf_dispatched = args.hf_device_map == "auto"
     if not args.cpu_offload_modules and not is_hf_dispatched:
@@ -985,6 +996,9 @@ def main():
         from pathlib import Path
         Path(args.abso_sensitivity).mkdir(parents=True, exist_ok=False)
         args.abso_token_hash = tensor_hash([("calibration", torch.cat(calibration_data, dim=0))])
+    if args.abso_mechanism_eval:
+        from pathlib import Path
+        Path(args.abso_mechanism_eval).mkdir(parents=True, exist_ok=False)
     if args.save_calibration_tokens:
         import tempfile
         from pathlib import Path
@@ -1099,6 +1113,10 @@ def main():
     if args.abso_sensitivity:
         from src.quantization.nada_diagnostics import run_abso_sensitivity
         run_abso_sensitivity(model, tokenizer, args)
+        return
+    if args.abso_mechanism_eval:
+        from src.quantization.nada_diagnostics import run_abso_mechanism_eval
+        run_abso_mechanism_eval(model, tokenizer, args)
         return
     if args.nada_diagnostics:
         from src.quantization.nada_diagnostics import run_diagnostics

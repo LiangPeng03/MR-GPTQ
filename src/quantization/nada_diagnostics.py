@@ -466,6 +466,378 @@ def run_abso_sensitivity(model, tokenizer, args):
     print("ALL ABSO ARMS DONE:", root / "summary.tsv", flush=True)
 
 
+@torch.no_grad()
+def run_abso_mechanism_eval(model, tokenizer, args):
+    """Controlled layer-isolated downstream distortion check: Uniform vs WH vs BASO.
+
+    Feeds identical A16 (unquantized activation, frozen WMSE-W quantized weight)
+    inputs into each layer on held-out WikiText-2 and C4 validation sequences,
+    measuring both control errors (raw input MSE, linear projection MSE) and
+    exact full-sequence nonlinear downstream errors (causal attention logits
+    MSE, softmax KL divergence, attention output MSE, SwiGLU product MSE, and
+    full MLP output MSE through down_proj).
+    """
+    from ..utils.data_utils import get_wikitext2, get_c4_eval
+
+    model.eval()
+    root = Path(args.abso_mechanism_eval)
+    blocks = list(model.model.layers)
+    num_layers = len(blocks)
+    layers = [(n, m) for n, m in model.named_modules() if isinstance(m, QLinear)]
+    if len(layers) != 7 * num_layers:
+        raise RuntimeError(f"Unexpected projection count: {len(layers)}")
+    base = {n: m.act_quantizer for n, m in layers}
+    for n, m in layers:
+        if (m._train_mode or base[n] is None or base[n].observer.value != "lss"
+                or base[n]._track_global_scale or not hasattr(m, "_nada_diag_importance")):
+            raise RuntimeError(f"Expected frozen LSS quantizer and calibrated WH importance on {n}")
+        if hasattr(m, "_abso_qk") != n.endswith((".q_proj", ".k_proj", ".v_proj")):
+            raise RuntimeError(f"QK sensitivity mismatch on {n}")
+        if hasattr(m, "_abso_swiglu") != n.endswith((".gate_proj", ".up_proj")):
+            raise RuntimeError(f"SwiGLU sensitivity mismatch on {n}")
+
+    arms = ("Uniform", "WH", "BASO")
+
+    def make_quantizers(fc, baso_vec):
+        orig = fc.act_quantizer
+        dev = fc.weight.device
+        q_wh = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
+                         scale_precision="e4m3", observer="lss_wmse")
+        q_wh.global_scale = orig.global_scale.clone()
+        q_wh._track_global_scale = False
+        q_wh.importance = _unit_mean(fc._nada_diag_importance).to(dev)
+
+        q_baso = Quantizer(bits=4, format="nvfp", granularity="group", group_size=16,
+                           scale_precision="e4m3", observer="lss_wmse")
+        q_baso.global_scale = orig.global_scale.clone()
+        q_baso._track_global_scale = False
+        q_baso.importance = _unit_mean(baso_vec).to(dev)
+        return {"Uniform": orig, "WH": q_wh, "BASO": q_baso}
+
+    qkv_qtz = [make_quantizers(b.self_attn.q_proj, b.self_attn.q_proj._abso_qk) for b in blocks]
+    mlp_qtz = [make_quantizers(b.mlp.gate_proj, b.mlp.gate_proj._abso_swiglu) for b in blocks]
+
+    n_seqs = max(1, int(getattr(args, "abso_mechanism_seqs", 16)))
+    datasets_eval = [
+        ("wikitext2", get_wikitext2(tokenizer, args.sequence_length)[:n_seqs]),
+        ("c4", get_c4_eval(tokenizer, args.sequence_length)[:n_seqs]),
+    ]
+    if not all(len(d) for _, d in datasets_eval):
+        raise ValueError("Empty held-out evaluation set")
+
+    metric_keys = (
+        "qkv_scale_change_pct", "qkv_x_rel_mse", "qkv_lin_rel_mse",
+        "attn_logit_rel_mse", "attn_kl", "attn_out_rel_mse",
+        "mlp_scale_change_pct", "mlp_x_rel_mse", "mlp_lin_rel_mse",
+        "swiglu_rel_mse", "mlp_out_rel_mse",
+    )
+
+    device = next(model.parameters()).device
+    causal_masks = {}
+
+    def get_causal_mask(seq_len, dev):
+        key = (seq_len, dev)
+        if key not in causal_masks:
+            causal_masks[key] = torch.tril(
+                torch.ones((seq_len, seq_len), device=dev, dtype=torch.bool)
+            )
+        return causal_masks[key]
+
+    def project_qkv(attn, x_in, cos, sin):
+        seq_len = x_in.shape[1]
+        d = attn.head_dim
+        rep = attn.num_key_value_groups
+        q_lin = F.linear(x_in, attn.q_proj.weight, attn.q_proj.bias)
+        k_lin = F.linear(x_in, attn.k_proj.weight, attn.k_proj.bias)
+        v_lin = F.linear(x_in, attn.v_proj.weight, attn.v_proj.bias)
+        q = q_lin.view(1, seq_len, -1, d)
+        k = k_lin.view(1, seq_len, -1, d)
+        v = v_lin.view(1, seq_len, -1, d)
+        if hasattr(attn, "q_norm"):
+            q = attn.q_norm(q)
+            k = attn.k_norm(k)
+        q = _rotate(q[0].transpose(0, 1).float(), cos, sin)
+        k = _rotate(k[0].transpose(0, 1).float(), cos, sin)
+        v = v[0].transpose(0, 1).float()
+        if rep != 1:
+            k = k.repeat_interleave(rep, dim=0)
+            v = v.repeat_interleave(rep, dim=0)
+        return q_lin.float(), k_lin.float(), v_lin.float(), q, k, v
+
+    per_layer_rows = []
+    summary_rows = []
+
+    # Temporarily disable all activation quantizers so every block receives
+    # the exact same A16 hidden states under frozen WMSE-W quantized weights.
+    for _, layer in layers:
+        layer.act_quantizer = None
+
+    try:
+        for ds_name, samples in datasets_eval:
+            stats = [
+                {
+                    arm: dict(
+                        qkv_changed=0, qkv_groups=0,
+                        qkv_x_sse=0.0, qkv_x_ref=0.0,
+                        qkv_lin_sse=0.0, qkv_lin_ref=0.0,
+                        logit_sse=0.0, logit_ref=0.0,
+                        kl_sum=0.0, kl_tokens=0,
+                        attn_out_sse=0.0, attn_out_ref=0.0,
+                        mlp_changed=0, mlp_groups=0,
+                        mlp_x_sse=0.0, mlp_x_ref=0.0,
+                        mlp_lin_sse=0.0, mlp_lin_ref=0.0,
+                        glu_sse=0.0, glu_ref=0.0,
+                        mlp_out_sse=0.0, mlp_out_ref=0.0,
+                    )
+                    for arm in arms
+                }
+                for _ in range(num_layers)
+            ]
+            rope_cache = [None] * num_layers
+            hooks = []
+
+            def make_rope_hook(li):
+                def _hook(_mod, inputs, kwargs):
+                    pe = kwargs.get("position_embeddings")
+                    if pe is None and len(inputs) > 1:
+                        pe = inputs[1]
+                    rope_cache[li] = pe
+                return _hook
+
+            def make_qkv_hook(li, attn):
+                def _hook(_mod, inputs):
+                    x = inputs[0].detach()
+                    pe = rope_cache[li]
+                    rope_cache[li] = None
+                    if pe is None or x.ndim != 3 or x.shape[0] != 1:
+                        raise RuntimeError(f"Unexpected QKV hook state at layer {li}")
+                    seq_len = x.shape[1]
+                    d = attn.head_dim
+                    cos, sin = (t.reshape(1, seq_len, d).float().to(x.device) for t in pe)
+                    mask = get_causal_mask(seq_len, x.device)
+                    q_lin_r, k_lin_r, v_lin_r, qr, kr, vr = project_qkv(attn, x, cos, sin)
+                    x_f = x.float()
+                    x_ref_sq = x_f.square().sum().item()
+                    lin_ref_sq = (
+                        q_lin_r.square().sum().item()
+                        + k_lin_r.square().sum().item()
+                        + v_lin_r.square().sum().item()
+                    )
+                    arm_qkv = {}
+                    s_uniform = None
+                    for arm in arms:
+                        qtz = qkv_qtz[li][arm]
+                        sc, zr = qtz.get_quantization_params(x)
+                        xh = qtz(x, sc, zr)
+                        st = stats[li][arm]
+                        if arm == "Uniform":
+                            s_uniform = sc
+                        else:
+                            st["qkv_changed"] += int((sc != s_uniform).sum().item())
+                        st["qkv_groups"] += sc.numel()
+                        st["qkv_x_sse"] += (xh.float() - x_f).square().sum().item()
+                        st["qkv_x_ref"] += x_ref_sq
+                        q_lin_h, k_lin_h, v_lin_h, qh, kh, vh = project_qkv(attn, xh, cos, sin)
+                        st["qkv_lin_sse"] += (
+                            (q_lin_h - q_lin_r).square().sum().item()
+                            + (k_lin_h - k_lin_r).square().sum().item()
+                            + (v_lin_h - v_lin_r).square().sum().item()
+                        )
+                        st["qkv_lin_ref"] += lin_ref_sq
+                        arm_qkv[arm] = (qh, kh, vh)
+
+                    n_heads = qr.shape[0]
+                    scaling = attn.scaling
+                    for h0 in range(0, n_heads, 8):
+                        h1 = min(h0 + 8, n_heads)
+                        s_ref = torch.bmm(qr[h0:h1], kr[h0:h1].transpose(1, 2)) * scaling
+                        s_ref_sq = s_ref.masked_fill(~mask, 0.0).square().sum().item()
+                        log_p_ref = F.log_softmax(s_ref.masked_fill(~mask, float("-inf")), dim=-1)
+                        p_ref = log_p_ref.exp()
+                        out_ref = torch.bmm(p_ref, vr[h0:h1])
+                        out_ref_sq = out_ref.square().sum().item()
+                        for arm in arms:
+                            qh, kh, vh = arm_qkv[arm]
+                            s_hat = torch.bmm(qh[h0:h1], kh[h0:h1].transpose(1, 2)) * scaling
+                            st = stats[li][arm]
+                            st["logit_sse"] += (s_hat - s_ref).masked_fill(~mask, 0.0).square().sum().item()
+                            st["logit_ref"] += s_ref_sq
+                            log_p_hat = F.log_softmax(s_hat.masked_fill(~mask, float("-inf")), dim=-1)
+                            p_hat = log_p_hat.exp()
+                            kl_val = torch.where(
+                                mask, p_ref * (log_p_ref - log_p_hat), torch.zeros_like(p_ref)
+                            ).sum().item()
+                            st["kl_sum"] += kl_val
+                            st["kl_tokens"] += (h1 - h0) * seq_len
+                            out_hat = torch.bmm(p_hat, vh[h0:h1])
+                            st["attn_out_sse"] += (out_hat - out_ref).square().sum().item()
+                            st["attn_out_ref"] += out_ref_sq
+                return _hook
+
+            def make_mlp_hook(li, mlp):
+                def _hook(_mod, inputs):
+                    x = inputs[0].detach()
+                    x_f = x.float()
+                    x_ref_sq = x_f.square().sum().item()
+                    a_ref = F.linear(x, mlp.gate_proj.weight, mlp.gate_proj.bias).float()
+                    b_ref = F.linear(x, mlp.up_proj.weight, mlp.up_proj.bias).float()
+                    z_ref = F.silu(a_ref) * b_ref
+                    y_ref = F.linear(
+                        mlp.down_in_transform(z_ref.to(x.dtype)),
+                        mlp.down_proj.weight, mlp.down_proj.bias,
+                    ).float()
+                    lin_ref_sq = a_ref.square().sum().item() + b_ref.square().sum().item()
+                    glu_ref_sq = z_ref.square().sum().item()
+                    mlp_ref_sq = y_ref.square().sum().item()
+                    s_uniform = None
+                    for arm in arms:
+                        qtz = mlp_qtz[li][arm]
+                        sc, zr = qtz.get_quantization_params(x)
+                        xh = qtz(x, sc, zr)
+                        st = stats[li][arm]
+                        if arm == "Uniform":
+                            s_uniform = sc
+                        else:
+                            st["mlp_changed"] += int((sc != s_uniform).sum().item())
+                        st["mlp_groups"] += sc.numel()
+                        st["mlp_x_sse"] += (xh.float() - x_f).square().sum().item()
+                        st["mlp_x_ref"] += x_ref_sq
+                        a_hat = F.linear(xh, mlp.gate_proj.weight, mlp.gate_proj.bias).float()
+                        b_hat = F.linear(xh, mlp.up_proj.weight, mlp.up_proj.bias).float()
+                        z_hat = F.silu(a_hat) * b_hat
+                        y_hat = F.linear(
+                            mlp.down_in_transform(z_hat.to(x.dtype)),
+                            mlp.down_proj.weight, mlp.down_proj.bias,
+                        ).float()
+                        st["mlp_lin_sse"] += (
+                            (a_hat - a_ref).square().sum().item()
+                            + (b_hat - b_ref).square().sum().item()
+                        )
+                        st["mlp_lin_ref"] += lin_ref_sq
+                        st["glu_sse"] += (z_hat - z_ref).square().sum().item()
+                        st["glu_ref"] += glu_ref_sq
+                        st["mlp_out_sse"] += (y_hat - y_ref).square().sum().item()
+                        st["mlp_out_ref"] += mlp_ref_sq
+                return _hook
+
+            for li, block in enumerate(blocks):
+                hooks.append(block.self_attn.register_forward_pre_hook(
+                    make_rope_hook(li), with_kwargs=True
+                ))
+                hooks.append(block.self_attn.q_proj.register_forward_pre_hook(
+                    make_qkv_hook(li, block.self_attn)
+                ))
+                hooks.append(block.mlp.gate_proj.register_forward_pre_hook(
+                    make_mlp_hook(li, block.mlp)
+                ))
+
+            try:
+                for si, sample in enumerate(samples):
+                    model(sample.to(device))
+                    if (si + 1) % 4 == 0 or si + 1 == len(samples):
+                        print(f"[MECH] {ds_name} seq {si + 1}/{len(samples)}", flush=True)
+            finally:
+                for h in hooks:
+                    h.remove()
+
+            # Compute per-layer metrics and macro averages
+            ds_layer_metrics = {arm: {k: [] for k in metric_keys} for arm in arms}
+            for li in range(num_layers):
+                for arm in arms:
+                    st = stats[li][arm]
+                    m = {
+                        "qkv_scale_change_pct": 100.0 * st["qkv_changed"] / max(1, st["qkv_groups"]),
+                        "qkv_x_rel_mse": st["qkv_x_sse"] / max(1e-30, st["qkv_x_ref"]),
+                        "qkv_lin_rel_mse": st["qkv_lin_sse"] / max(1e-30, st["qkv_lin_ref"]),
+                        "attn_logit_rel_mse": st["logit_sse"] / max(1e-30, st["logit_ref"]),
+                        "attn_kl": st["kl_sum"] / max(1, st["kl_tokens"]),
+                        "attn_out_rel_mse": st["attn_out_sse"] / max(1e-30, st["attn_out_ref"]),
+                        "mlp_scale_change_pct": 100.0 * st["mlp_changed"] / max(1, st["mlp_groups"]),
+                        "mlp_x_rel_mse": st["mlp_x_sse"] / max(1e-30, st["mlp_x_ref"]),
+                        "mlp_lin_rel_mse": st["mlp_lin_sse"] / max(1e-30, st["mlp_lin_ref"]),
+                        "swiglu_rel_mse": st["glu_sse"] / max(1e-30, st["glu_ref"]),
+                        "mlp_out_rel_mse": st["mlp_out_sse"] / max(1e-30, st["mlp_out_ref"]),
+                    }
+                    for k in metric_keys:
+                        ds_layer_metrics[arm][k].append(m[k])
+                    per_layer_rows.append(dict(dataset=ds_name, layer=li, arm=arm, **m))
+
+            # Aggregate summary rows + layer win counts
+            means = {
+                arm: {k: sum(ds_layer_metrics[arm][k]) / num_layers for k in metric_keys}
+                for arm in arms
+            }
+            for arm in arms:
+                row = dict(model=args.model_name_or_path, dataset=ds_name, arm=arm,
+                           num_layers=num_layers, num_seqs=len(samples))
+                for k in metric_keys:
+                    row[k] = means[arm][k]
+                    if k.endswith("_pct"):
+                        continue
+                    row[f"{k}_rel_vs_Uniform_pct"] = (
+                        (means[arm][k] / means["Uniform"][k] - 1.0) * 100.0
+                        if means["Uniform"][k] > 0 else 0.0
+                    )
+                    if arm == "BASO":
+                        wins_u = sum(
+                            ds_layer_metrics["BASO"][k][li] < ds_layer_metrics["Uniform"][k][li]
+                            for li in range(num_layers)
+                        )
+                        wins_w = sum(
+                            ds_layer_metrics["BASO"][k][li] < ds_layer_metrics["WH"][k][li]
+                            for li in range(num_layers)
+                        )
+                        row[f"{k}_wins_vs_Uniform"] = f"{wins_u}/{num_layers}"
+                        row[f"{k}_wins_vs_WH"] = f"{wins_w}/{num_layers}"
+                    else:
+                        row[f"{k}_wins_vs_Uniform"] = ""
+                        row[f"{k}_wins_vs_WH"] = ""
+                summary_rows.append(row)
+                print(
+                    f"[MECH SUMMARY] {ds_name} {arm:7s} | "
+                    f"QKV_x={means[arm]['qkv_x_rel_mse']:.6e} "
+                    f"QKV_lin={means[arm]['qkv_lin_rel_mse']:.6e} "
+                    f"Logit={means[arm]['attn_logit_rel_mse']:.6e} "
+                    f"KL={means[arm]['attn_kl']:.6e} "
+                    f"AttnOut={means[arm]['attn_out_rel_mse']:.6e} | "
+                    f"MLP_x={means[arm]['mlp_x_rel_mse']:.6e} "
+                    f"MLP_lin={means[arm]['mlp_lin_rel_mse']:.6e} "
+                    f"SwiGLU={means[arm]['swiglu_rel_mse']:.6e} "
+                    f"MLPOut={means[arm]['mlp_out_rel_mse']:.6e}",
+                    flush=True,
+                )
+            print(
+                f"[MECH WINS BASO ({ds_name}, {num_layers} layers)] "
+                + " | ".join(
+                    f"{k}: vsU={summary_rows[-1][f'{k}_wins_vs_Uniform']} vsWH={summary_rows[-1][f'{k}_wins_vs_WH']}"
+                    for k in ("qkv_x_rel_mse", "qkv_lin_rel_mse", "attn_logit_rel_mse",
+                              "attn_kl", "attn_out_rel_mse", "mlp_x_rel_mse",
+                              "mlp_lin_rel_mse", "swiglu_rel_mse", "mlp_out_rel_mse")
+                ),
+                flush=True,
+            )
+    finally:
+        for n, layer in layers:
+            layer.act_quantizer = base[n]
+
+    (root / "manifest.json").write_text(json.dumps(dict(
+        model=args.model_name_or_path, seed=args.seed,
+        calibration_samples=args.num_sequences, sequence_length=args.sequence_length,
+        eval_seqs_per_dataset=n_seqs, datasets=[d for d, _ in datasets_eval],
+        num_layers=num_layers, qk_norm=model.config.model_type == "qwen3",
+        gpu=torch.cuda.get_device_name(0), torch_version=torch.__version__,
+    ), indent=2))
+    with (root / "per_layer.csv").open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=list(per_layer_rows[0]))
+        writer.writeheader()
+        writer.writerows(per_layer_rows)
+    with (root / "summary.tsv").open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=list(summary_rows[0]), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(summary_rows)
+    print("MECHANISM EVAL DONE:", root / "summary.tsv", flush=True)
+
+
 def tensor_hash(tensors):
     digest = hashlib.sha256()
     for name, tensor in tensors:

@@ -1461,7 +1461,11 @@ def gptq_quantization(
                     max_val = layer.weight.abs().max().to(torch.float32).view(1)
                     fp16_global_scales[layer_name] = FP8_E4M3_MAX * FP4_E2M1_MAX * get_reciprocal(max_val)
 
-        collect_abso = bool(getattr(args, "abso_sensitivity", None) or getattr(args, "nada_bilinear_abso", False))
+        collect_abso = bool(
+            getattr(args, "abso_sensitivity", None)
+            or getattr(args, "nada_bilinear_abso", False)
+            or getattr(args, "abso_mechanism_eval", None)
+        )
         # Capture pre-GICS down_proj column norms (already aligned with down_perm on gate/up rows).
         pre_down_col_sq = None
         if collect_abso:
